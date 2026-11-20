@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   and,
   type AppDb,
+  asc,
   auditLogs,
   desc,
   documentParticipants,
@@ -26,10 +27,13 @@ import {
   canAcceptSuggestions,
   canAnnotate,
   canManageDocument,
+  defaultDocumentRoleForSystemRole,
   PrivacyModeSchema,
   RoleSchema,
+  SystemRoleSchema,
   type AnonymityPolicy,
   type Role,
+  type SystemRole,
 } from "@pdf-collab/shared-types";
 import {
   docBackplaneChannel,
@@ -60,7 +64,6 @@ import {
   updateParticipantPrivacyMode,
 } from "./privacy-service.js";
 import { MemoryRateLimiter, type IRateLimiter } from "./rate-limit.js";
-import { DEMO_ACCOUNTS } from "./seed.js";
 import type { IObjectStore } from "./storage.js";
 import {
   acceptSuggestionWithOcc,
@@ -103,7 +106,6 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
   const pdfQueue = options.pdfQueue ?? new NoopPdfIngestQueue();
   const wsPublicUrl = options.wsPublicUrl ?? process.env.WS_PUBLIC_URL ?? "ws://127.0.0.1:4001";
 
-  // trustProxy: true is required behind Railway's TLS-terminating edge proxy
   const app = Fastify({ logger: false, trustProxy: true, bodyLimit: 50 * 1024 * 1024 });
 
   await app.register(cors, {
@@ -150,7 +152,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       reply.header("Retry-After", String(retryAfterSec));
       void reply.code(429).send({
         error: "RATE_LIMITED",
-        message: "Too many requests. Please slow down and try again.",
+        message: "Too many requests. Please wait before trying again.",
         retryAfterSeconds: retryAfterSec,
       });
       return false;
@@ -158,21 +160,46 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     return true;
   };
 
+  const requireSystemAdmin = async (req: FastifyRequest, reply: FastifyReply) => {
+    const user = await resolveSessionUser(db, req);
+    if (!user) {
+      void reply.code(401).send({ error: "UNAUTHENTICATED" });
+      return null;
+    }
+    if (user.systemRole !== "SYSTEM_ADMIN") {
+      void reply.code(403).send({
+        error: "ADMIN_REQUIRED",
+        message: "Only a System Administrator can perform this action.",
+      });
+      return null;
+    }
+    return user;
+  };
+
   /**
    * Strict document ACL gate: verifies explicit membership in `document_participants`
-   * (never auto-enrolls arbitrary authenticated users who guess/receive a doc UUID).
+   * (or grants SYSTEM_ADMIN administrative oversight as OWNER).
    */
   const requireDocumentMember = async (
     docId: string,
     userId: string,
+    systemRole: SystemRole,
     minRole: Role = "VIEWER",
     reply: FastifyReply
   ) => {
-    const participant = await getDocumentParticipant(db, docId, userId);
+    let participant = await getDocumentParticipant(db, docId, userId);
+    if (!participant && systemRole === "SYSTEM_ADMIN") {
+      participant = await ensureDocumentParticipant(db, {
+        documentId: docId,
+        userId,
+        role: "OWNER",
+      });
+    }
     if (!participant) {
       void reply.code(403).send({
         error: "ACCESS_DENIED",
-        message: "You do not have access to this document. Request an invite or share link from the owner.",
+        message:
+          "You are not assigned to this learning resource. Request access from the Owner or System Administrator.",
       });
       return null;
     }
@@ -190,6 +217,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
 
   app.get("/health", async () => ({
     status: "ok",
+    platform: "LRQAS",
     service: process.env.RAILWAY_SERVICE_NAME ?? "api",
     environment: process.env.RAILWAY_ENVIRONMENT_NAME ?? process.env.NODE_ENV ?? "development",
     replicaId: process.env.RAILWAY_REPLICA_ID ?? null,
@@ -212,67 +240,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     };
   });
 
-  // ==================== AUTH & PASSWORD RESET ROUTES ====================
-
-  app.get("/api/v1/auth/demo-accounts", async () => {
-    const evaluated = featureFlags.evaluateAll();
-    if (!evaluated.demoAccountsEnabled) {
-      return { accounts: [] };
-    }
-    return {
-      accounts: DEMO_ACCOUNTS.map((a) => ({
-        email: a.email,
-        fullName: a.fullName,
-        role: a.role,
-        defaultPrivacyMode: a.defaultPrivacyMode,
-      })),
-    };
-  });
-
-  app.post("/api/v1/auth/register", async (req, reply) => {
-    if (!(await enforceRateLimit(req, reply, "auth-register", 15, 60_000))) return;
-
-    const schema = z.object({
-      email: z.string().email(),
-      password: z.string().min(8).max(128),
-      fullName: z.string().min(1).max(120),
-      defaultPrivacyMode: PrivacyModeSchema.optional(),
-    });
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ error: "INVALID_INPUT", details: parsed.error.flatten() });
-    }
-
-    const email = parsed.data.email.toLowerCase().trim();
-    const existing = await db.select().from(users).where(eq(users.email, email)).limit(1);
-    if (existing[0]) {
-      return reply.code(409).send({ error: "EMAIL_EXISTS", message: "Email already registered." });
-    }
-
-    const userId = crypto.randomUUID();
-    const privacyMode = parsed.data.defaultPrivacyMode ?? "FULL_NAME";
-    await db.insert(users).values({
-      id: userId,
-      email,
-      passwordHash: hashPassword(parsed.data.password),
-      fullName: parsed.data.fullName.trim(),
-      avatarUrl: `https://api.dicebear.com/9.x/initials/svg?seed=${encodeURIComponent(parsed.data.fullName.trim())}`,
-      defaultPrivacyMode: privacyMode,
-    });
-
-    const { sessionId, expiresAt } = await createSession(db, userId);
-    setSessionCookie(reply, sessionId, expiresAt);
-
-    return reply.code(201).send({
-      sessionToken: sessionId,
-      user: {
-        id: userId,
-        email,
-        fullName: parsed.data.fullName.trim(),
-        defaultPrivacyMode: privacyMode,
-      },
-    });
-  });
+  // ==================== AUTH ROUTES (NO SELF-REGISTRATION, NO DEMO LOGIN) ====================
 
   app.post("/api/v1/auth/login", async (req, reply) => {
     const authLimit = Number(process.env.AUTH_RATE_LIMIT_PER_MIN ?? 20);
@@ -284,7 +252,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      return reply.code(400).send({ error: "INVALID_INPUT" });
+      return reply.code(400).send({ error: "INVALID_INPUT", message: "Enter a valid email and password." });
     }
 
     const email = parsed.data.email.toLowerCase().trim();
@@ -292,7 +260,14 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
       return reply
         .code(401)
-        .send({ error: "INVALID_CREDENTIALS", message: "Invalid email or password." });
+        .send({ error: "INVALID_CREDENTIALS", message: "Invalid email address or password." });
+    }
+
+    if (!user.isActive) {
+      return reply.code(403).send({
+        error: "ACCOUNT_SUSPENDED",
+        message: "This account has been suspended. Contact the System Administrator.",
+      });
     }
 
     const { sessionId, expiresAt } = await createSession(db, user.id);
@@ -305,9 +280,49 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         email: user.email,
         fullName: user.fullName,
         avatarUrl: user.avatarUrl,
+        systemRole: user.systemRole,
+        isActive: user.isActive,
+        mustChangePassword: user.mustChangePassword,
         defaultPrivacyMode: user.defaultPrivacyMode,
       },
     };
+  });
+
+  app.post("/api/v1/auth/change-password", async (req, reply) => {
+    if (!(await enforceRateLimit(req, reply, "auth-change-pw", 10, 60_000))) return;
+
+    const user = await resolveSessionUser(db, req);
+    if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+    const schema = z.object({
+      currentPassword: z.string().min(1),
+      newPassword: z.string().min(12).max(128),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "INVALID_INPUT",
+        message: "New password must be at least 12 characters.",
+      });
+    }
+
+    const [row] = await db.select().from(users).where(eq(users.id, user.id)).limit(1);
+    if (!row || !verifyPassword(parsed.data.currentPassword, row.passwordHash)) {
+      return reply.code(401).send({
+        error: "INVALID_CREDENTIALS",
+        message: "Current password is incorrect.",
+      });
+    }
+
+    await db
+      .update(users)
+      .set({
+        passwordHash: hashPassword(parsed.data.newPassword),
+        mustChangePassword: false,
+      })
+      .where(eq(users.id, user.id));
+
+    return { ok: true };
   });
 
   app.post("/api/v1/auth/password-reset/request", async (req, reply) => {
@@ -320,8 +335,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const email = parsed.data.email.toLowerCase().trim();
     const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
 
-    // Always return 200 to prevent account enumeration
-    if (!user) {
+    if (!user || !user.isActive) {
       return { ok: true };
     }
 
@@ -336,8 +350,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
 
     return {
       ok: true,
-      // Only expose reset token in non-production for local dev / automated tests
-      ...(process.env.NODE_ENV !== "production" ? { devResetToken: rawToken } : {}),
+      ...(process.env.NODE_ENV === "test" ? { devResetToken: rawToken } : {}),
     };
   });
 
@@ -346,10 +359,15 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
 
     const schema = z.object({
       token: z.string().min(16),
-      newPassword: z.string().min(8).max(128),
+      newPassword: z.string().min(12).max(128),
     });
     const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return reply.code(400).send({ error: "INVALID_INPUT" });
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "INVALID_INPUT",
+        message: "Password must be at least 12 characters.",
+      });
+    }
 
     const tokenHash = sha256Hex(parsed.data.token);
     const [row] = await db
@@ -367,7 +385,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
 
     await db
       .update(users)
-      .set({ passwordHash: hashPassword(parsed.data.newPassword) })
+      .set({ passwordHash: hashPassword(parsed.data.newPassword), mustChangePassword: false })
       .where(eq(users.id, row.userId));
 
     await db
@@ -375,47 +393,23 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       .set({ usedAt: new Date() })
       .where(eq(passwordResetTokens.id, row.id));
 
-    // Revoke all existing sessions on password reset
     await db.delete(sessions).where(eq(sessions.userId, row.userId));
 
     return { ok: true };
   });
 
-  app.post("/api/v1/auth/demo-login", async (req, reply) => {
-    if (!featureFlags.evaluateAll().demoAccountsEnabled) {
-      return reply.code(403).send({
-        error: "DEMO_LOGIN_DISABLED",
-        message: "Demo sign-in is disabled via Railway Feature Flags / production configuration.",
-      });
+  app.post("/api/v1/auth/logout", async (req, reply) => {
+    const cookieToken = req.cookies?.["lrqas_session"];
+    const headerToken = req.headers["x-session-token"];
+    const sid =
+      typeof headerToken === "string" && headerToken
+        ? headerToken
+        : typeof cookieToken === "string" && cookieToken
+          ? cookieToken
+          : null;
+    if (sid) {
+      await db.delete(sessions).where(eq(sessions.id, sid));
     }
-    const schema = z.object({ email: z.string().email() });
-    const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return reply.code(400).send({ error: "INVALID_INPUT" });
-
-    const email = parsed.data.email.toLowerCase().trim();
-    if (!DEMO_ACCOUNTS.some((d) => d.email === email)) {
-      return reply.code(403).send({ error: "NOT_A_DEMO_ACCOUNT" });
-    }
-
-    const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
-    if (!user) return reply.code(404).send({ error: "USER_NOT_FOUND" });
-
-    const { sessionId, expiresAt } = await createSession(db, user.id);
-    setSessionCookie(reply, sessionId, expiresAt);
-
-    return {
-      sessionToken: sessionId,
-      user: {
-        id: user.id,
-        email: user.email,
-        fullName: user.fullName,
-        avatarUrl: user.avatarUrl,
-        defaultPrivacyMode: user.defaultPrivacyMode,
-      },
-    };
-  });
-
-  app.post("/api/v1/auth/logout", async (_req, reply) => {
     clearSessionCookie(reply);
     return { ok: true };
   });
@@ -426,11 +420,244 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     return { user };
   });
 
-  // ==================== DOCUMENTS & SANDBOXED INGESTION ROUTES ====================
+  // ==================== SYSTEM ADMIN USER PROVISIONING & ROLE TAGGING ====================
+
+  app.get("/api/v1/admin/users", async (req, reply) => {
+    const admin = await requireSystemAdmin(req, reply);
+    if (!admin) return;
+
+    const rows = await db
+      .select({
+        id: users.id,
+        email: users.email,
+        fullName: users.fullName,
+        systemRole: users.systemRole,
+        isActive: users.isActive,
+        mustChangePassword: users.mustChangePassword,
+        defaultPrivacyMode: users.defaultPrivacyMode,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .orderBy(asc(users.createdAt));
+
+    return { users: rows };
+  });
+
+  app.post("/api/v1/admin/users", async (req, reply) => {
+    const admin = await requireSystemAdmin(req, reply);
+    if (!admin) return;
+
+    const schema = z.object({
+      email: z.string().email(),
+      fullName: z.string().min(2).max(120),
+      password: z.string().min(12).max(128),
+      systemRole: SystemRoleSchema,
+      defaultPrivacyMode: PrivacyModeSchema.optional(),
+      mustChangePassword: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: "INVALID_INPUT",
+        message: "Provide valid name, email, role tag, and a password of at least 12 characters.",
+        details: parsed.error.flatten(),
+      });
+    }
+
+    const email = parsed.data.email.toLowerCase().trim();
+    const existing = await db.select().from(users).where(eq(users.email, email)).limit(1);
+    if (existing[0]) {
+      return reply
+        .code(409)
+        .send({ error: "EMAIL_EXISTS", message: "A user with that email already exists." });
+    }
+
+    const id = crypto.randomUUID();
+    const defaultPrivacyMode =
+      parsed.data.defaultPrivacyMode ??
+      (parsed.data.systemRole === "EVALUATOR" ? "INITIALS_ONLY" : "FULL_NAME");
+    const mustChangePassword = parsed.data.mustChangePassword ?? true;
+
+    await db.insert(users).values({
+      id,
+      email,
+      passwordHash: hashPassword(parsed.data.password),
+      fullName: parsed.data.fullName.trim(),
+      avatarUrl: null,
+      systemRole: parsed.data.systemRole,
+      isActive: true,
+      mustChangePassword,
+      defaultPrivacyMode,
+    });
+
+    return reply.code(201).send({
+      user: {
+        id,
+        email,
+        fullName: parsed.data.fullName.trim(),
+        systemRole: parsed.data.systemRole,
+        isActive: true,
+        mustChangePassword,
+        defaultPrivacyMode,
+      },
+    });
+  });
+
+  app.patch<{ Params: { userId: string } }>("/api/v1/admin/users/:userId", async (req, reply) => {
+    const admin = await requireSystemAdmin(req, reply);
+    if (!admin) return;
+
+    const schema = z.object({
+      fullName: z.string().min(2).max(120).optional(),
+      systemRole: SystemRoleSchema.optional(),
+      isActive: z.boolean().optional(),
+      defaultPrivacyMode: PrivacyModeSchema.optional(),
+      temporaryPassword: z.string().min(12).max(128).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "INVALID_INPUT", details: parsed.error.flatten() });
+    }
+
+    const { userId } = req.params;
+    const [target] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+    if (!target) return reply.code(404).send({ error: "USER_NOT_FOUND" });
+
+    if (userId === admin.id && parsed.data.isActive === false) {
+      return reply.code(400).send({
+        error: "CANNOT_SUSPEND_SELF",
+        message: "You cannot suspend your own System Administrator account.",
+      });
+    }
+    if (userId === admin.id && parsed.data.systemRole && parsed.data.systemRole !== "SYSTEM_ADMIN") {
+      return reply.code(400).send({
+        error: "CANNOT_DEMOTE_SELF",
+        message: "You cannot remove your own System Administrator role.",
+      });
+    }
+
+    const updates: Partial<typeof users.$inferInsert> = {};
+    if (parsed.data.fullName !== undefined) updates.fullName = parsed.data.fullName.trim();
+    if (parsed.data.systemRole !== undefined) updates.systemRole = parsed.data.systemRole;
+    if (parsed.data.isActive !== undefined) updates.isActive = parsed.data.isActive;
+    if (parsed.data.defaultPrivacyMode !== undefined) {
+      updates.defaultPrivacyMode = parsed.data.defaultPrivacyMode;
+    }
+    if (parsed.data.temporaryPassword !== undefined) {
+      updates.passwordHash = hashPassword(parsed.data.temporaryPassword);
+      updates.mustChangePassword = true;
+    }
+
+    if (Object.keys(updates).length > 0) {
+      await db.update(users).set(updates).where(eq(users.id, userId));
+    }
+
+    // Revoke all active sessions if user was suspended or had password reset by admin
+    if (parsed.data.isActive === false || parsed.data.temporaryPassword !== undefined) {
+      await db.delete(sessions).where(eq(sessions.userId, userId));
+    }
+
+    const [updated] = await db
+      .select({
+        id: users.id,
+        email: users.email,
+        fullName: users.fullName,
+        systemRole: users.systemRole,
+        isActive: users.isActive,
+        mustChangePassword: users.mustChangePassword,
+        defaultPrivacyMode: users.defaultPrivacyMode,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1);
+
+    return { user: updated };
+  });
+
+  app.delete<{ Params: { userId: string } }>("/api/v1/admin/users/:userId", async (req, reply) => {
+    const admin = await requireSystemAdmin(req, reply);
+    if (!admin) return;
+
+    if (req.params.userId === admin.id) {
+      return reply.code(400).send({
+        error: "CANNOT_DELETE_SELF",
+        message: "You cannot delete your own System Administrator account.",
+      });
+    }
+
+    await db.delete(users).where(eq(users.id, req.params.userId));
+    return { ok: true };
+  });
+
+  /**
+   * Directory of active personnel (Evaluators, Authors, Editors, Admins) for
+   * assigning reviewers to learning resource PDFs.
+   */
+  app.get("/api/v1/directory/users", async (req, reply) => {
+    const user = await resolveSessionUser(db, req);
+    if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+    if (user.systemRole === "EVALUATOR") {
+      return reply.code(403).send({
+        error: "FORBIDDEN",
+        message: "Only System Administrators, Authors, and Editors can browse the personnel directory.",
+      });
+    }
+
+    const rows = await db
+      .select({
+        id: users.id,
+        email: users.email,
+        fullName: users.fullName,
+        systemRole: users.systemRole,
+      })
+      .from(users)
+      .where(eq(users.isActive, true))
+      .orderBy(asc(users.fullName));
+
+    return { users: rows };
+  });
+
+  // ==================== LEARNING RESOURCE DOCUMENTS ROUTES ====================
 
   app.get("/api/v1/documents", async (req, reply) => {
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+    // System Administrators can oversee all learning resources across LRQAS
+    if (user.systemRole === "SYSTEM_ADMIN") {
+      const allDocs = await db
+        .select({
+          id: documents.id,
+          title: documents.title,
+          activeRevisionId: documents.activeRevisionId,
+          anonymityPolicy: documents.anonymityPolicy,
+          currentCommitSeq: documents.currentCommitSeq,
+          updatedAt: documents.updatedAt,
+          createdAt: documents.createdAt,
+        })
+        .from(documents)
+        .orderBy(desc(documents.updatedAt));
+
+      const myParts = await db
+        .select()
+        .from(documentParticipants)
+        .where(eq(documentParticipants.userId, user.id));
+      const partMap = new Map(myParts.map((p) => [p.documentId, p]));
+
+      return {
+        documents: allDocs.map((d) => {
+          const p = partMap.get(d.id);
+          return {
+            ...d,
+            role: (p?.role as Role) ?? "OWNER",
+            privacyMode: p?.privacyMode ?? user.defaultPrivacyMode,
+            actorId: p?.actorId ?? null,
+          };
+        }),
+      };
+    }
 
     const rows = await db
       .select({
@@ -459,6 +686,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
+    if (user.systemRole === "EVALUATOR") {
+      return reply.code(403).send({
+        error: "UPLOAD_FORBIDDEN",
+        message: "Evaluators cannot upload new learning resources. Contact an Author, Editor, or System Admin.",
+      });
+    }
+
     const filePart = await req.file();
     if (!filePart) {
       return reply.code(400).send({ error: "MISSING_FILE", message: "Attach a PDF file." });
@@ -473,9 +707,8 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
 
     const documentId = crypto.randomUUID();
     const revisionId = crypto.randomUUID();
-    const title = (filePart.filename || "Untitled Document.pdf").replace(/\.pdf$/i, "");
+    const title = (filePart.filename || "Untitled Learning Resource.pdf").replace(/\.pdf$/i, "");
 
-    // Production async sandboxed worker path: upload raw PDF & hand off to isolated pdf-worker
     if (pdfQueue.enabled) {
       const storedRaw = await objectStore.putPdf(rawPdfBytes);
 
@@ -523,7 +756,6 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       });
     }
 
-    // Inline sanitized ingestion (compact/local mode): strips embedded JS/actions before saving
     let parsedPdf: PDFDocument;
     try {
       parsedPdf = await PDFDocument.load(rawPdfBytes, { ignoreEncryption: false });
@@ -589,7 +821,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const [docRow] = await db.select().from(documents).where(eq(documents.id, docId)).limit(1);
     if (!docRow) return reply.code(404).send({ error: "NOT_FOUND" });
 
-    const participant = await requireDocumentMember(docId, user.id, "VIEWER", reply);
+    const participant = await requireDocumentMember(docId, user.id, user.systemRole, "VIEWER", reply);
     if (!participant) return;
 
     const [revision] = docRow.activeRevisionId
@@ -617,6 +849,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       me: {
         actorId: participant.actorId,
         role: participant.role,
+        systemRole: user.systemRole,
         privacyMode: participant.privacyMode,
         assignedColor: participant.assignedColor,
         disambiguator: participant.disambiguator,
@@ -632,7 +865,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const user = await resolveSessionUser(db, req);
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-      const participant = await requireDocumentMember(req.params.docId, user.id, "VIEWER", reply);
+      const participant = await requireDocumentMember(
+        req.params.docId,
+        user.id,
+        user.systemRole,
+        "VIEWER",
+        reply
+      );
       if (!participant) return;
 
       const [rev] = await db
@@ -657,10 +896,6 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     }
   );
 
-  /**
-   * Serves immutable PDF binary with HTTP 206 Partial Content Range streaming
-   * gated by strict document participant ACL membership.
-   */
   app.get<{ Params: { docId: string; revId: string } }>(
     "/api/v1/documents/:docId/revisions/:revId/file",
     async (req, reply) => {
@@ -668,7 +903,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
       const { docId, revId } = req.params;
-      const participant = await requireDocumentMember(docId, user.id, "VIEWER", reply);
+      const participant = await requireDocumentMember(docId, user.id, user.systemRole, "VIEWER", reply);
       if (!participant) return;
 
       const [rev] = await db
@@ -714,7 +949,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     }
   );
 
-  // ==================== REVOCABLE SHARE LINKS (STRICT ACL) ====================
+  // ==================== REVOCABLE SHARE LINKS ====================
 
   app.post<{ Params: { docId: string } }>(
     "/api/v1/documents/:docId/share-links",
@@ -722,7 +957,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const user = await resolveSessionUser(db, req);
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-      const me = await requireDocumentMember(req.params.docId, user.id, "OWNER", reply);
+      const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
       if (!me) return;
 
       const schema = z.object({
@@ -757,7 +992,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
 
       return reply.code(201).send({
         id,
-        token: rawToken, // Returned once at creation time; only SHA-256 hash stored in DB
+        token: rawToken,
         role: parsed.data.role,
         expiresAt,
       });
@@ -770,7 +1005,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const user = await resolveSessionUser(db, req);
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-      const me = await requireDocumentMember(req.params.docId, user.id, "OWNER", reply);
+      const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
       if (!me) return;
 
       const links = await db
@@ -795,7 +1030,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const user = await resolveSessionUser(db, req);
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-      const me = await requireDocumentMember(req.params.docId, user.id, "OWNER", reply);
+      const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
       if (!me) return;
 
       await db
@@ -877,7 +1112,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const [docRow] = await db.select().from(documents).where(eq(documents.id, docId)).limit(1);
     if (!docRow) return reply.code(404).send({ error: "NOT_FOUND" });
 
-    const participant = await requireDocumentMember(docId, user.id, "VIEWER", reply);
+    const participant = await requireDocumentMember(docId, user.id, user.systemRole, "VIEWER", reply);
     if (!participant) return;
 
     const profile = projectParticipantProfile({
@@ -913,13 +1148,19 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     };
   });
 
-  // ==================== PRIVACY & PARTICIPANT ROUTES ====================
+  // ==================== PRIVACY & PARTICIPANT ASSIGNMENT ====================
 
   app.patch<{ Params: { docId: string } }>("/api/v1/documents/:docId/me/privacy", async (req, reply) => {
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-    const participant = await requireDocumentMember(req.params.docId, user.id, "VIEWER", reply);
+    const participant = await requireDocumentMember(
+      req.params.docId,
+      user.id,
+      user.systemRole,
+      "VIEWER",
+      reply
+    );
     if (!participant) return;
 
     const schema = z.object({
@@ -949,7 +1190,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const parsed = schema.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ error: "INVALID_INPUT" });
 
-      const participant = await requireDocumentMember(req.params.docId, user.id, "OWNER", reply);
+      const participant = await requireDocumentMember(
+        req.params.docId,
+        user.id,
+        user.systemRole,
+        "OWNER",
+        reply
+      );
       if (!participant || !canManageDocument(participant.role)) return;
 
       if (
@@ -985,12 +1232,12 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-    const me = await requireDocumentMember(req.params.docId, user.id, "OWNER", reply);
+    const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
     if (!me) return;
 
     const schema = z.object({
       email: z.string().email(),
-      role: RoleSchema,
+      role: RoleSchema.optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: "INVALID_INPUT" });
@@ -1000,11 +1247,14 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       .from(users)
       .where(eq(users.email, parsed.data.email.toLowerCase().trim()))
       .limit(1);
-    if (!targetUser) {
+    if (!targetUser || !targetUser.isActive) {
       return reply
         .code(404)
-        .send({ error: "USER_NOT_FOUND", message: "No user found with that email." });
+        .send({ error: "USER_NOT_FOUND", message: "No active user found with that email." });
     }
+
+    const assignedRole =
+      parsed.data.role ?? defaultDocumentRoleForSystemRole(targetUser.systemRole as SystemRole);
 
     const existing = await db
       .select()
@@ -1020,13 +1270,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     if (existing[0]) {
       await db
         .update(documentParticipants)
-        .set({ role: parsed.data.role })
+        .set({ role: assignedRole })
         .where(eq(documentParticipants.id, existing[0].id));
     } else {
       await ensureDocumentParticipant(db, {
         documentId: req.params.docId,
         userId: targetUser.id,
-        role: parsed.data.role,
+        role: assignedRole,
       });
     }
 
@@ -1049,7 +1299,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-    const me = await requireDocumentMember(req.params.docId, user.id, "COMMENTER", reply);
+    const me = await requireDocumentMember(
+      req.params.docId,
+      user.id,
+      user.systemRole,
+      "COMMENTER",
+      reply
+    );
     if (!me || !canAnnotate(me.role)) return;
 
     const schema = z.object({
@@ -1085,7 +1341,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const user = await resolveSessionUser(db, req);
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-      const me = await requireDocumentMember(req.params.docId, user.id, "EDITOR", reply);
+      const me = await requireDocumentMember(
+        req.params.docId,
+        user.id,
+        user.systemRole,
+        "EDITOR",
+        reply
+      );
       if (!me || !canAcceptSuggestions(me.role)) return;
 
       const body = (req.body as { expectedVersion?: number } | undefined) ?? {};
@@ -1120,7 +1382,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const user = await resolveSessionUser(db, req);
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-      const me = await requireDocumentMember(req.params.docId, user.id, "EDITOR", reply);
+      const me = await requireDocumentMember(
+        req.params.docId,
+        user.id,
+        user.systemRole,
+        "EDITOR",
+        reply
+      );
       if (!me || !canAcceptSuggestions(me.role)) return;
 
       const result = await rejectSuggestionWithOcc(db, backplane, {
@@ -1137,7 +1405,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-    const me = await requireDocumentMember(req.params.docId, user.id, "VIEWER", reply);
+    const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "VIEWER", reply);
     if (!me) return;
 
     const rows = await db
@@ -1153,7 +1421,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-    const me = await requireDocumentMember(req.params.docId, user.id, "OWNER", reply);
+    const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
     if (!me) return;
 
     const [docRow] = await db
@@ -1189,7 +1457,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const user = await resolveSessionUser(db, req);
       if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
 
-      const me = await requireDocumentMember(req.params.docId, user.id, "VIEWER", reply);
+      const me = await requireDocumentMember(
+        req.params.docId,
+        user.id,
+        user.systemRole,
+        "VIEWER",
+        reply
+      );
       if (!me) return;
 
       const mode = req.query.mode === "flattened" ? "flattened" : "annotated";

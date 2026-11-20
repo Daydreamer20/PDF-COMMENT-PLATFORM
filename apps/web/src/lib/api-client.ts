@@ -3,17 +3,18 @@ import type {
   PrivacyMode,
   ProjectedActorProfile,
   Role,
+  SystemRole,
 } from "@pdf-collab/shared-types";
 
 declare global {
   interface Window {
-    __FOLIOSYNC_CONFIG__?: { apiUrl?: string };
+    __LRQAS_CONFIG__?: { apiUrl?: string };
   }
 }
 
 export function getApiBaseUrl(): string {
   if (typeof window !== "undefined") {
-    const runtimeUrl = window.__FOLIOSYNC_CONFIG__?.apiUrl?.trim();
+    const runtimeUrl = window.__LRQAS_CONFIG__?.apiUrl?.trim();
     if (runtimeUrl) return runtimeUrl.replace(/\/+$/, "");
   }
   const buildUrl = process.env.NEXT_PUBLIC_API_URL?.trim();
@@ -21,7 +22,7 @@ export function getApiBaseUrl(): string {
   return "http://127.0.0.1:4000";
 }
 
-const SESSION_STORAGE_KEY = "foliosync_tab_session_token";
+const SESSION_STORAGE_KEY = "lrqas_tab_session_token";
 
 export function getTabSessionToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -84,7 +85,28 @@ export interface UserSummary {
   email: string;
   fullName: string;
   avatarUrl: string | null;
+  systemRole: SystemRole;
+  isActive: boolean;
+  mustChangePassword: boolean;
   defaultPrivacyMode: PrivacyMode;
+}
+
+export interface ManagedUserRecord {
+  id: string;
+  email: string;
+  fullName: string;
+  systemRole: SystemRole;
+  isActive: boolean;
+  mustChangePassword: boolean;
+  defaultPrivacyMode: PrivacyMode;
+  createdAt: string;
+}
+
+export interface DirectoryUserRecord {
+  id: string;
+  email: string;
+  fullName: string;
+  systemRole: SystemRole;
 }
 
 export interface DocumentListItem {
@@ -97,7 +119,7 @@ export interface DocumentListItem {
   createdAt: string;
   role: Role;
   privacyMode: PrivacyMode;
-  actorId: string;
+  actorId: string | null;
 }
 
 export interface DocumentDetailResponse {
@@ -114,6 +136,7 @@ export interface DocumentDetailResponse {
   me: {
     actorId: string;
     role: Role;
+    systemRole: SystemRole;
     privacyMode: PrivacyMode;
     assignedColor: string;
     disambiguator: string | null;
@@ -125,25 +148,6 @@ export interface DocumentDetailResponse {
 export const apiClient = {
   getMe: () => requestJson<{ user: UserSummary }>("/api/v1/auth/me"),
 
-  getDemoAccounts: () =>
-    requestJson<{
-      accounts: Array<{
-        email: string;
-        fullName: string;
-        role: Role;
-        defaultPrivacyMode: PrivacyMode;
-      }>;
-    }>("/api/v1/auth/demo-accounts"),
-
-  demoLogin: async (email: string) => {
-    const res = await requestJson<{ sessionToken: string; user: UserSummary }>(
-      "/api/v1/auth/demo-login",
-      { method: "POST", body: JSON.stringify({ email }) }
-    );
-    setTabSessionToken(res.sessionToken);
-    return res;
-  },
-
   login: async (email: string, password: string) => {
     const res = await requestJson<{ sessionToken: string; user: UserSummary }>(
       "/api/v1/auth/login",
@@ -153,31 +157,64 @@ export const apiClient = {
     return res;
   },
 
-  register: async (input: {
-    email: string;
-    password: string;
-    fullName: string;
-    defaultPrivacyMode?: PrivacyMode;
-  }) => {
-    const res = await requestJson<{ sessionToken: string; user: UserSummary }>(
-      "/api/v1/auth/register",
-      { method: "POST", body: JSON.stringify(input) }
-    );
-    setTabSessionToken(res.sessionToken);
-    return res;
-  },
+  changePassword: (currentPassword: string, newPassword: string) =>
+    requestJson<{ ok: boolean }>("/api/v1/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
 
   logout: async () => {
     setTabSessionToken(null);
     await requestJson<{ ok: boolean }>("/api/v1/auth/logout", { method: "POST", body: "{}" });
   },
 
+  // System Admin user management
+  adminListUsers: () => requestJson<{ users: ManagedUserRecord[] }>("/api/v1/admin/users"),
+
+  adminCreateUser: (input: {
+    email: string;
+    fullName: string;
+    password: string;
+    systemRole: SystemRole;
+    defaultPrivacyMode?: PrivacyMode;
+    mustChangePassword?: boolean;
+  }) =>
+    requestJson<{ user: ManagedUserRecord }>("/api/v1/admin/users", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  adminUpdateUser: (
+    userId: string,
+    input: {
+      fullName?: string;
+      systemRole?: SystemRole;
+      isActive?: boolean;
+      defaultPrivacyMode?: PrivacyMode;
+      temporaryPassword?: string;
+    }
+  ) =>
+    requestJson<{ user: ManagedUserRecord }>(`/api/v1/admin/users/${userId}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
+
+  adminDeleteUser: (userId: string) =>
+    requestJson<{ ok: boolean }>(`/api/v1/admin/users/${userId}`, {
+      method: "DELETE",
+    }),
+
+  // Active personnel directory (for assigning reviewers to learning resources)
+  listDirectoryUsers: () =>
+    requestJson<{ users: DirectoryUserRecord[] }>("/api/v1/directory/users"),
+
+  // Learning Resource documents
   listDocuments: () => requestJson<{ documents: DocumentListItem[] }>("/api/v1/documents"),
 
   uploadDocument: async (file: File) => {
     const form = new FormData();
     form.append("file", file, file.name);
-    return requestJson<{ id: string; title: string; activeRevisionId: string; pageCount: number }>(
+    return requestJson<{ id: string; title: string; activeRevisionId: string; pageCount?: number }>(
       "/api/v1/documents",
       { method: "POST", body: form }
     );
@@ -206,7 +243,7 @@ export const apiClient = {
       { method: "PATCH", body: JSON.stringify({ anonymityPolicy }) }
     ),
 
-  inviteParticipant: (docId: string, email: string, role: Role) =>
+  inviteParticipant: (docId: string, email: string, role?: Role) =>
     requestJson<{ directory: ProjectedActorProfile[] }>(
       `/api/v1/documents/${docId}/participants`,
       { method: "POST", body: JSON.stringify({ email, role }) }
@@ -289,7 +326,7 @@ export const apiClient = {
     const blob = await res.blob();
     const disposition = res.headers.get("Content-Disposition") ?? "";
     const match = disposition.match(/filename="([^"]+)"/);
-    const filename = match?.[1] ?? `document_${mode}.pdf`;
+    const filename = match?.[1] ?? `learning_resource_${mode}.pdf`;
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;

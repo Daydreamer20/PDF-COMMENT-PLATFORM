@@ -1,6 +1,7 @@
 import {
   bigint,
   bigserial,
+  boolean,
   customType,
   index,
   integer,
@@ -24,6 +25,9 @@ export const users = pgTable("users", {
   passwordHash: text("password_hash").notNull(),
   fullName: text("full_name").notNull(),
   avatarUrl: text("avatar_url"),
+  systemRole: text("system_role").notNull().default("EVALUATOR"),
+  isActive: boolean("is_active").notNull().default(true),
+  mustChangePassword: boolean("must_change_password").notNull().default(false),
   defaultPrivacyMode: text("default_privacy_mode").notNull().default("FULL_NAME"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

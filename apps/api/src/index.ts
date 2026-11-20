@@ -1,5 +1,6 @@
 export * from "./app.js";
 export * from "./auth.js";
+export * from "./bootstrap-admin.js";
 export * from "./storage.js";
 export * from "./privacy-service.js";
 export * from "./suggestion-occ-service.js";
@@ -7,4 +8,3 @@ export * from "./export-service.js";
 export * from "./feature-flags.js";
 export * from "./pdf-queue.js";
 export * from "./rate-limit.js";
-export * from "./seed.js";

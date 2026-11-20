@@ -1,7 +1,31 @@
 import { z } from "zod";
 
+export const SystemRoleSchema = z.enum(["SYSTEM_ADMIN", "EVALUATOR", "AUTHOR", "EDITOR"]);
+export type SystemRole = z.infer<typeof SystemRoleSchema>;
+
+export const SYSTEM_ROLE_LABELS: Record<SystemRole, string> = {
+  SYSTEM_ADMIN: "System Admin",
+  EVALUATOR: "Evaluator",
+  AUTHOR: "Author",
+  EDITOR: "Editor",
+};
+
 export const RoleSchema = z.enum(["OWNER", "EDITOR", "COMMENTER", "VIEWER"]);
 export type Role = z.infer<typeof RoleSchema>;
+
+export function defaultDocumentRoleForSystemRole(systemRole: SystemRole): Role {
+  switch (systemRole) {
+    case "SYSTEM_ADMIN":
+      return "OWNER";
+    case "EDITOR":
+      return "EDITOR";
+    case "AUTHOR":
+      return "EDITOR";
+    case "EVALUATOR":
+    default:
+      return "COMMENTER";
+  }
+}
 
 export const PrivacyModeSchema = z.enum(["FULL_NAME", "INITIALS_ONLY"]);
 export type PrivacyMode = z.infer<typeof PrivacyModeSchema>;

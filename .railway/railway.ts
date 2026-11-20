@@ -10,26 +10,14 @@ import {
 } from "railway/iac";
 
 /**
- * FolioSync — Production Railway Infrastructure as Code (.railway/railway.ts)
- *
- * 100% Railway-native stack (zero AWS dependencies):
- * - Managed PostgreSQL 16 + transactional versioned preDeploy migrations
- * - Managed Redis (dual-stack IPv6 tickets, rate limits, distributed compaction mutex, PDF ingest queue)
- * - Native Railway Storage Bucket (virtual-hosted SigV4 PDF storage)
- * - Sandboxed Python PDF Worker (`pdf-worker` consuming Railway Redis queue)
- * - Native OpenTelemetry Tracing (`api`, `sync-gateway`, `web`)
- * - Native Railway Feature Flags (Signals)
- * - Native Railway Edge CDN on `web` static assets
+ * LRQAS — Learning Resource Quality Assurance System
+ * Production Railway Infrastructure as Code (.railway/railway.ts)
  */
-export default defineRailway((ctx) => {
-  const isProd = ctx.isEnvironment("production");
-
-  // ---------- Data & Storage Layer ----------
+export default defineRailway(() => {
   const db = postgres("postgres");
   const cache = redis("redis");
-  const pdfBucket = bucket("pdf-storage", { region: "iad" });
+  const pdfBucket = bucket("pdf-storage", { region: "sin" });
 
-  // ---------- Sandboxed Async PDF Ingestion Worker ----------
   const pdfWorker = service("pdf-worker", {
     build: {
       builder: "DOCKERFILE",
@@ -51,7 +39,6 @@ export default defineRailway((ctx) => {
     },
   });
 
-  // ---------- Real-Time CRDT & Presence WebSocket Gateway ----------
   const syncGateway = service("sync-gateway", {
     build: {
       builder: "DOCKERFILE",
@@ -84,7 +71,6 @@ export default defineRailway((ctx) => {
     },
   });
 
-  // ---------- Core REST Control Plane API ----------
   const api = service("api", {
     build: {
       builder: "DOCKERFILE",
@@ -117,7 +103,6 @@ export default defineRailway((ctx) => {
       EMBED_SYNC_GATEWAY: "false",
       PDF_WORKER_QUEUE_ENABLED: "true",
       COOKIE_SAME_SITE: "none",
-      SEED_DEMO_DATA: isProd ? "false" : "true",
       RAILWAY_BUCKET_NAME: preserve(),
       RAILWAY_BUCKET_ENDPOINT: preserve(),
       RAILWAY_BUCKET_REGION: preserve(),
@@ -131,7 +116,6 @@ export default defineRailway((ctx) => {
     },
   });
 
-  // ---------- Next.js 15 Collaborative PDF Studio ----------
   const web = service("web", {
     build: {
       builder: "DOCKERFILE",
@@ -168,7 +152,7 @@ export default defineRailway((ctx) => {
     },
   });
 
-  return project("foliosync-pdf-platform", {
+  return project("lrqas-platform", {
     environments: ["production", "staging"],
     resources: [
       ...group("Data & Storage", [db, cache, pdfBucket]),

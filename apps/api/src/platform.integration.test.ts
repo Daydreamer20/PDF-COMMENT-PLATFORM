@@ -1,10 +1,10 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import * as decoding from "lib0/decoding";
 import * as encoding from "lib0/encoding";
 import * as syncProtocol from "y-protocols/sync";
-import * as Y from "yjs";
 import { createDbConnection, type DbConnection } from "@pdf-collab/db";
 import {
   decodeFrame,
@@ -15,15 +15,59 @@ import {
   type DirectoryEvent,
 } from "@pdf-collab/shared-types";
 import { CollaborativePdfDoc } from "@pdf-collab/crdt-schema";
-import { PDFDocument, PDFName } from "pdf-lib";
-import { MemoryBackplane, MemoryDistributedLock, MemoryTicketStore, PdfSyncGateway } from "@pdf-collab/sync-gateway";
+import { PDFDocument, PDFName, StandardFonts } from "pdf-lib";
+import {
+  MemoryBackplane,
+  MemoryDistributedLock,
+  MemoryTicketStore,
+  PdfSyncGateway,
+} from "@pdf-collab/sync-gateway";
 import { createApiApp, parseCorsOriginEnv } from "./app.js";
+import { bootstrapSystemAdminFromEnv } from "./bootstrap-admin.js";
 import { stripDangerousPdfActions } from "./pdf-queue.js";
-import { seedDemoWorkspace } from "./seed.js";
 import { MemoryObjectStore, RailwayBucketStore } from "./storage.js";
 import type { FastifyInstance } from "fastify";
 
-describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", () => {
+function randomTestPassword(): string {
+  return `Lrqa-${crypto.randomBytes(12).toString("base64url")}-9!`;
+}
+
+async function generateMinimalPdfBytes(): Promise<Buffer> {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page1 = doc.addPage([612, 792]);
+  page1.drawText("LRQAS Quality Assurance Evaluation Fixture — Page 1", {
+    x: 48,
+    y: 720,
+    size: 14,
+    font,
+  });
+  const page2 = doc.addPage([612, 792]);
+  page2.drawText("Learning Outcomes & Assessment Rubric — Page 2", {
+    x: 48,
+    y: 720,
+    size: 14,
+    font,
+  });
+  return Buffer.from(await doc.save());
+}
+
+function buildMultipartPdf(filename: string, pdfBytes: Buffer): {
+  boundary: string;
+  payload: Buffer;
+} {
+  const boundary = `----lrqas-test-${crypto.randomBytes(8).toString("hex")}`;
+  const head = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+      `Content-Type: application/pdf\r\n\r\n`,
+    "utf8"
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+  return { boundary, payload: Buffer.concat([head, pdfBytes, tail]) };
+}
+
+describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurrency", () => {
   let dbConn: DbConnection;
   let objectStore: MemoryObjectStore;
   let ticketStore: MemoryTicketStore;
@@ -34,15 +78,55 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
   let sampleDocId: string;
   let sampleRevId: string;
 
+  // Ephemeral runtime-only test credentials (zero hardcoded secrets)
+  const adminEmail = "sysadmin@lrqas.test";
+  const adminPassword = randomTestPassword();
+  const authorEmail = "author.aj@lrqas.test";
+  const authorPassword = randomTestPassword();
+  const editorEmail = "editor.bs@lrqas.test";
+  const editorPassword = randomTestPassword();
+  const evaluatorEmail = "evaluator.aj@lrqas.test";
+  const evaluatorPassword = randomTestPassword();
+
+  let adminToken: string;
+  let authorToken: string;
+  let editorToken: string;
+  let evaluatorToken: string;
+
+  async function loginWithPassword(email: string, password: string): Promise<string> {
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      payload: { email, password },
+    });
+    expect(res.statusCode).toBe(200);
+    return (res.json() as { sessionToken: string }).sessionToken;
+  }
+
+  async function getWsTicket(sessionToken: string, docId: string): Promise<string> {
+    const res = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${docId}/ws-ticket`,
+      headers: { "x-session-token": sessionToken },
+    });
+    expect(res.statusCode).toBe(200);
+    return (res.json() as { ticket: string }).ticket;
+  }
+
   beforeAll(async () => {
     dbConn = await createDbConnection({ pgliteDir: "memory://" });
     objectStore = new MemoryObjectStore();
     ticketStore = new MemoryTicketStore();
     backplane = new MemoryBackplane();
 
-    const seeded = await seedDemoWorkspace(dbConn.db, objectStore);
-    sampleDocId = seeded.documentId;
-    sampleRevId = seeded.revisionId;
+    // Bootstrap clean System Administrator strictly from env vars
+    process.env.BOOTSTRAP_ADMIN_EMAIL = adminEmail;
+    process.env.BOOTSTRAP_ADMIN_PASSWORD = adminPassword;
+    process.env.BOOTSTRAP_ADMIN_NAME = "System Administrator";
+    process.env.BOOTSTRAP_ADMIN_MUST_CHANGE_PASSWORD = "false";
+    const bootstrap = await bootstrapSystemAdminFromEnv(dbConn.db);
+    expect(bootstrap).toBe(true);
+    delete process.env.BOOTSTRAP_ADMIN_PASSWORD;
 
     gateway = new PdfSyncGateway({
       db: dbConn.db,
@@ -60,6 +144,134 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
       wsPublicUrl: wsUrl,
     });
     await app.ready();
+
+    adminToken = await loginWithPassword(adminEmail, adminPassword);
+
+    // System Admin provisions Author, Editor, and Evaluator with role tags
+    const createAuthor = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/users",
+      headers: { "x-session-token": adminToken },
+      payload: {
+        email: authorEmail,
+        fullName: "Alicia Javier",
+        password: authorPassword,
+        systemRole: "AUTHOR",
+        defaultPrivacyMode: "FULL_NAME",
+        mustChangePassword: false,
+      },
+    });
+    expect(createAuthor.statusCode).toBe(201);
+
+    const createEditor = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/users",
+      headers: { "x-session-token": adminToken },
+      payload: {
+        email: editorEmail,
+        fullName: "Bruno Santos",
+        password: editorPassword,
+        systemRole: "EDITOR",
+        defaultPrivacyMode: "FULL_NAME",
+        mustChangePassword: false,
+      },
+    });
+    expect(createEditor.statusCode).toBe(201);
+
+    // Evaluator shares "AJ" initials with Author (Alicia Javier) to test disambiguation
+    const createEvaluator = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/users",
+      headers: { "x-session-token": adminToken },
+      payload: {
+        email: evaluatorEmail,
+        fullName: "Arturo Jimenez",
+        password: evaluatorPassword,
+        systemRole: "EVALUATOR",
+        defaultPrivacyMode: "INITIALS_ONLY",
+        mustChangePassword: false,
+      },
+    });
+    expect(createEvaluator.statusCode).toBe(201);
+
+    authorToken = await loginWithPassword(authorEmail, authorPassword);
+    editorToken = await loginWithPassword(editorEmail, editorPassword);
+    evaluatorToken = await loginWithPassword(evaluatorEmail, evaluatorPassword);
+
+    // Author uploads a fresh PDF learning resource
+    const pdfBytes = await generateMinimalPdfBytes();
+    const { boundary, payload } = buildMultipartPdf("Grade8-Science-Module.pdf", pdfBytes);
+    const uploadRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/documents",
+      headers: {
+        "x-session-token": authorToken,
+        "content-type": `multipart/form-data; boundary=${boundary}`,
+      },
+      payload,
+    });
+    expect(uploadRes.statusCode).toBe(201);
+    const uploaded = uploadRes.json() as { id: string; activeRevisionId: string };
+    sampleDocId = uploaded.id;
+    sampleRevId = uploaded.activeRevisionId;
+
+    // Author assigns Editor and Evaluator to the learning resource
+    const assignEditor = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/participants`,
+      headers: { "x-session-token": authorToken },
+      payload: { email: editorEmail, role: "EDITOR" },
+    });
+    expect(assignEditor.statusCode).toBe(200);
+
+    const assignEvaluator = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/participants`,
+      headers: { "x-session-token": authorToken },
+      payload: { email: evaluatorEmail, role: "COMMENTER" },
+    });
+    expect(assignEvaluator.statusCode).toBe(200);
+
+    // Register two competing overlapping suggestions for OCC race test
+    const sug1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/suggestions`,
+      headers: { "x-session-token": editorToken },
+      payload: {
+        id: "sug-occ-1",
+        revisionId: sampleRevId,
+        annotationId: "ann-occ-1",
+        threadId: "thr-occ-1",
+        pageIndex: 0,
+        startChar: 10,
+        endChar: 40,
+        quads: [{ x: 0.1, y: 0.12, w: 0.5, h: 0.03 }],
+        operation: "REPLACE",
+        originalText: "Assessment Rubric",
+        proposedText: "Competency-Based Assessment Rubric",
+      },
+    });
+    expect(sug1.statusCode).toBe(201);
+
+    const sug2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/suggestions`,
+      headers: { "x-session-token": evaluatorToken },
+      payload: {
+        id: "sug-occ-2",
+        revisionId: sampleRevId,
+        annotationId: "ann-occ-2",
+        threadId: "thr-occ-2",
+        pageIndex: 0,
+        startChar: 15,
+        endChar: 45,
+        quads: [{ x: 0.12, y: 0.12, w: 0.5, h: 0.03 }],
+        operation: "REPLACE",
+        originalText: "Assessment Rubric",
+        proposedText: "Standards-Aligned Evaluation Rubric",
+      },
+    });
+    expect(sug2.statusCode).toBe(201);
   }, 30_000);
 
   afterAll(async () => {
@@ -70,60 +282,184 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     await dbConn.close();
   });
 
-  async function loginDemo(email: string): Promise<string> {
-    const res = await app.inject({
+  it("blocks public self-registration & demo login, and enforces System Admin–only provisioning & role tags", async () => {
+    // 1. Public registration and demo endpoints must not exist
+    const regAttempt = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      payload: {
+        email: "uninvited@lrqas.test",
+        password: randomTestPassword(),
+        fullName: "Uninvited User",
+      },
+    });
+    expect(regAttempt.statusCode).toBe(404);
+
+    const demoLoginAttempt = await app.inject({
       method: "POST",
       url: "/api/v1/auth/demo-login",
-      payload: { email },
+      payload: { email: adminEmail },
     });
-    expect(res.statusCode).toBe(200);
-    return (res.json() as { sessionToken: string }).sessionToken;
-  }
+    expect(demoLoginAttempt.statusCode).toBe(404);
 
-  async function getWsTicket(sessionToken: string, docId: string): Promise<string> {
-    const res = await app.inject({
-      method: "POST",
-      url: `/api/v1/documents/${docId}/ws-ticket`,
-      headers: { "x-session-token": sessionToken },
+    const demoListAttempt = await app.inject({
+      method: "GET",
+      url: "/api/v1/auth/demo-accounts",
     });
-    expect(res.statusCode).toBe(200);
-    return (res.json() as { ticket: string }).ticket;
-  }
+    expect(demoListAttempt.statusCode).toBe(404);
+
+    // 2. Non-admins cannot create or list admin users
+    const nonAdminCreate = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/users",
+      headers: { "x-session-token": editorToken },
+      payload: {
+        email: "blocked@lrqas.test",
+        fullName: "Blocked User",
+        password: randomTestPassword(),
+        systemRole: "EVALUATOR",
+      },
+    });
+    expect(nonAdminCreate.statusCode).toBe(403);
+
+    // 3. Evaluators cannot upload new PDFs
+    const pdfBytes = await generateMinimalPdfBytes();
+    const { boundary, payload } = buildMultipartPdf("BlockedUpload.pdf", pdfBytes);
+    const evalUpload = await app.inject({
+      method: "POST",
+      url: "/api/v1/documents",
+      headers: {
+        "x-session-token": evaluatorToken,
+        "content-type": `multipart/form-data; boundary=${boundary}`,
+      },
+      payload,
+    });
+    expect(evalUpload.statusCode).toBe(403);
+
+    // 4. System Admin provisions a user with forced password change, re-tags, suspends, and revokes sessions
+    const tempPw = randomTestPassword();
+    const newPersonalPw = randomTestPassword();
+    const provRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/users",
+      headers: { "x-session-token": adminToken },
+      payload: {
+        email: "new.evaluator@lrqas.test",
+        fullName: "Clara Reyes",
+        password: tempPw,
+        systemRole: "EVALUATOR",
+      },
+    });
+    expect(provRes.statusCode).toBe(201);
+    const createdUser = (
+      provRes.json() as {
+        user: { id: string; systemRole: string; mustChangePassword: boolean; defaultPrivacyMode: string };
+      }
+    ).user;
+    expect(createdUser.systemRole).toBe("EVALUATOR");
+    expect(createdUser.mustChangePassword).toBe(true);
+    expect(createdUser.defaultPrivacyMode).toBe("INITIALS_ONLY");
+
+    // First login reports mustChangePassword=true; change-password clears it
+    const firstLogin = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      payload: { email: "new.evaluator@lrqas.test", password: tempPw },
+    });
+    expect(firstLogin.statusCode).toBe(200);
+    const firstBody = firstLogin.json() as {
+      sessionToken: string;
+      user: { mustChangePassword: boolean };
+    };
+    expect(firstBody.user.mustChangePassword).toBe(true);
+
+    const pwChangeRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/change-password",
+      headers: { "x-session-token": firstBody.sessionToken },
+      payload: { currentPassword: tempPw, newPassword: newPersonalPw },
+    });
+    expect(pwChangeRes.statusCode).toBe(200);
+
+    const meAfterPw = await app.inject({
+      method: "GET",
+      url: "/api/v1/auth/me",
+      headers: { "x-session-token": firstBody.sessionToken },
+    });
+    expect((meAfterPw.json() as { user: { mustChangePassword: boolean } }).user.mustChangePassword).toBe(
+      false
+    );
+
+    // System Admin re-tags Clara from EVALUATOR -> EDITOR, then suspends her
+    const retagRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/admin/users/${createdUser.id}`,
+      headers: { "x-session-token": adminToken },
+      payload: { systemRole: "EDITOR" },
+    });
+    expect(retagRes.statusCode).toBe(200);
+    expect((retagRes.json() as { user: { systemRole: string } }).user.systemRole).toBe("EDITOR");
+
+    const suspendRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/admin/users/${createdUser.id}`,
+      headers: { "x-session-token": adminToken },
+      payload: { isActive: false },
+    });
+    expect(suspendRes.statusCode).toBe(200);
+
+    // Suspended user's existing session is invalidated (401) and fresh login is blocked (403)
+    const revokedMe = await app.inject({
+      method: "GET",
+      url: "/api/v1/auth/me",
+      headers: { "x-session-token": firstBody.sessionToken },
+    });
+    expect(revokedMe.statusCode).toBe(401);
+
+    const suspendedLogin = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      payload: { email: "new.evaluator@lrqas.test", password: newPersonalPw },
+    });
+    expect(suspendedLogin.statusCode).toBe(403);
+
+    // Clean up test user
+    const delRes = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/admin/users/${createdUser.id}`,
+      headers: { "x-session-token": adminToken },
+    });
+    expect(delRes.statusCode).toBe(200);
+  });
 
   it("enforces zero-leakage initials anonymity over raw WebSocket frames and live toggle", async () => {
-    const aliceToken = await loginDemo("alice@acme.io");
-    const bobToken = await loginDemo("bob@acme.io");
-    const aaronToken = await loginDemo("aaron@acme.io");
+    const editorTicket = await getWsTicket(editorToken, sampleDocId);
+    const evaluatorTicket = await getWsTicket(evaluatorToken, sampleDocId);
 
-    const bobTicket = await getWsTicket(bobToken, sampleDocId);
-    const aaronTicket = await getWsTicket(aaronToken, sampleDocId);
+    const editorRawFrames: string[] = [];
+    const editorDirectoryEvents: DirectoryEvent[] = [];
 
-    const bobRawFrames: string[] = [];
-    const bobDirectoryEvents: DirectoryEvent[] = [];
-
-    const bobWs = new WebSocket(wsUrl);
-    await new Promise<void>((resolve) => bobWs.once("open", resolve));
-    bobWs.on("message", (raw) => {
+    const editorWs = new WebSocket(wsUrl);
+    await new Promise<void>((resolve) => editorWs.once("open", resolve));
+    editorWs.on("message", (raw) => {
       const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
-      bobRawFrames.push(buf.toString("utf8"));
+      editorRawFrames.push(buf.toString("utf8"));
       const { type, payload } = decodeFrame(new Uint8Array(buf));
       if (type === WS_FRAME.DIRECTORY) {
-        bobDirectoryEvents.push(decodeJsonPayload<DirectoryEvent>(payload));
+        editorDirectoryEvents.push(decodeJsonPayload<DirectoryEvent>(payload));
       }
     });
-    bobWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: bobTicket }));
+    editorWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: editorTicket }));
 
-    // Wait for initial directory snapshot
     await new Promise<void>((resolve) => setTimeout(resolve, 150));
 
-    // Connect Aaron (in INITIALS_ONLY mode) and send cursor + highlight
-    const aaronWs = new WebSocket(wsUrl);
-    await new Promise<void>((resolve) => aaronWs.once("open", resolve));
-    aaronWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: aaronTicket }));
+    // Connect Evaluator (Arturo Jimenez, INITIALS_ONLY) and send live cursor
+    const evaluatorWs = new WebSocket(wsUrl);
+    await new Promise<void>((resolve) => evaluatorWs.once("open", resolve));
+    evaluatorWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: evaluatorTicket }));
     await new Promise<void>((resolve) => setTimeout(resolve, 100));
 
-    // Aaron emits live cursor awareness frame
-    aaronWs.send(
+    evaluatorWs.send(
       encodeJsonFrame(WS_FRAME.AWARENESS, {
         actorId: "spoofed-ignored-by-server",
         pageIndex: 0,
@@ -136,39 +472,38 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     );
     await new Promise<void>((resolve) => setTimeout(resolve, 100));
 
-    // Verify ZERO leakage of Aaron's PII in ANY frame Bob received
-    const allBobTraffic = bobRawFrames.join("\n");
-    expect(allBobTraffic).not.toContain("Aaron James");
-    expect(allBobTraffic).not.toContain("aaron@acme.io");
-    expect(allBobTraffic).not.toContain("Aaron%20James");
+    // Verify ZERO leakage of Evaluator's PII in ANY frame Editor received
+    const allEditorTraffic = editorRawFrames.join("\n");
+    expect(allEditorTraffic).not.toContain("Arturo Jimenez");
+    expect(allEditorTraffic).not.toContain(evaluatorEmail);
 
-    const initialSnap = bobDirectoryEvents.find((e) => e.type === "DIRECTORY_SNAPSHOT");
+    const initialSnap = editorDirectoryEvents.find((e) => e.type === "DIRECTORY_SNAPSHOT");
     expect(initialSnap).toBeDefined();
     if (initialSnap?.type === "DIRECTORY_SNAPSHOT") {
-      // Aaron (INITIALS_ONLY) shares "AJ" with Alice -> disambiguated as "AJ · 2" with null avatar
-      const aaronProfile = initialSnap.profiles.find((p) => p.isAnonymous && p.initials === "AJ");
-      expect(aaronProfile).toBeDefined();
-      expect(aaronProfile?.displayName).toBe("AJ · 2");
-      expect(aaronProfile?.avatarUrl).toBeNull();
+      // Arturo Jimenez shares "AJ" with Alicia Javier -> disambiguated as "AJ · 2"
+      const evalProfile = initialSnap.profiles.find((p) => p.isAnonymous && p.initials === "AJ");
+      expect(evalProfile).toBeDefined();
+      expect(evalProfile?.displayName).toBe("AJ · 2");
+      expect(evalProfile?.avatarUrl).toBeNull();
     }
 
-    // Now Alice live-toggles from FULL_NAME -> INITIALS_ONLY mid-session!
-    const framesBeforeToggle = bobRawFrames.length;
+    // Author live-toggles from FULL_NAME -> INITIALS_ONLY mid-session
+    const framesBeforeToggle = editorRawFrames.length;
     const toggleRes = await app.inject({
       method: "PATCH",
       url: `/api/v1/documents/${sampleDocId}/me/privacy`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
       payload: { privacyMode: "INITIALS_ONLY" },
     });
     expect(toggleRes.statusCode).toBe(200);
 
     await new Promise<void>((resolve) => setTimeout(resolve, 120));
 
-    const postToggleFrames = bobRawFrames.slice(framesBeforeToggle).join("\n");
-    expect(postToggleFrames).not.toContain("Alice Johnson");
-    expect(postToggleFrames).not.toContain("alice@acme.io");
+    const postToggleFrames = editorRawFrames.slice(framesBeforeToggle).join("\n");
+    expect(postToggleFrames).not.toContain("Alicia Javier");
+    expect(postToggleFrames).not.toContain(authorEmail);
 
-    const patchEvent = bobDirectoryEvents.find(
+    const patchEvent = editorDirectoryEvents.find(
       (e) => e.type === "DIRECTORY_PATCH" && e.profile.isAnonymous && e.profile.initials === "AJ"
     );
     expect(patchEvent).toBeDefined();
@@ -177,26 +512,23 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
       expect(patchEvent.profile.avatarUrl).toBeNull();
     }
 
-    // Restore Alice to FULL_NAME so subsequent tests start cleanly
+    // Restore Author to FULL_NAME
     await app.inject({
       method: "PATCH",
       url: `/api/v1/documents/${sampleDocId}/me/privacy`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
       payload: { privacyMode: "FULL_NAME" },
     });
 
-    bobWs.close();
-    aaronWs.close();
+    editorWs.close();
+    evaluatorWs.close();
   });
 
   it("serializes concurrent overlapping suggestion acceptances via OCC and supersedes sibling", async () => {
-    const aliceToken = await loginDemo("alice@acme.io");
-    const bobToken = await loginDemo("bob@acme.io");
-
     const listRes = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}/suggestions`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
     });
     expect(listRes.statusCode).toBe(200);
     const allSugs = (listRes.json() as { suggestions: Array<{ id: string; status: string }> })
@@ -204,30 +536,29 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     expect(allSugs.length).toBeGreaterThanOrEqual(2);
     const [sugA, sugB] = allSugs;
 
-    // Fire 8 concurrent competing acceptances across both overlapping suggestions
     const raceResponses = await Promise.all([
       app.inject({
         method: "POST",
         url: `/api/v1/documents/${sampleDocId}/suggestions/${sugA.id}/accept`,
-        headers: { "x-session-token": aliceToken },
+        headers: { "x-session-token": authorToken },
         payload: { expectedVersion: 1 },
       }),
       app.inject({
         method: "POST",
         url: `/api/v1/documents/${sampleDocId}/suggestions/${sugB.id}/accept`,
-        headers: { "x-session-token": bobToken },
+        headers: { "x-session-token": editorToken },
         payload: { expectedVersion: 1 },
       }),
       app.inject({
         method: "POST",
         url: `/api/v1/documents/${sampleDocId}/suggestions/${sugA.id}/accept`,
-        headers: { "x-session-token": bobToken },
+        headers: { "x-session-token": editorToken },
         payload: { expectedVersion: 1 },
       }),
       app.inject({
         method: "POST",
         url: `/api/v1/documents/${sampleDocId}/suggestions/${sugB.id}/accept`,
-        headers: { "x-session-token": aliceToken },
+        headers: { "x-session-token": authorToken },
         payload: { expectedVersion: 1 },
       }),
     ]);
@@ -245,11 +576,10 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     expect(winnerBody.accepted.commitSeq).toBe(1);
     expect(winnerBody.supersededIds).toHaveLength(1);
 
-    // Verify final database consistency
     const afterRes = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}/suggestions`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
     });
     const afterSugs = (
       afterRes.json() as {
@@ -264,14 +594,11 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
   });
 
   it("streams PDFs with HTTP 206 Partial Content and exports annotated + flattened PDFs", async () => {
-    const aliceToken = await loginDemo("alice@acme.io");
-
-    // HTTP Range request (Fast Web View streaming)
     const rangeRes = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}/revisions/${sampleRevId}/file`,
       headers: {
-        "x-session-token": aliceToken,
+        "x-session-token": authorToken,
         range: "bytes=0-1023",
       },
     });
@@ -280,68 +607,62 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     expect(rangeRes.rawPayload.subarray(0, 5).toString("ascii")).toBe("%PDF-");
     expect(rangeRes.rawPayload.byteLength).toBe(1024);
 
-    // Annotated ISO 32000-2 export
     const annotatedRes = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}/export?mode=annotated`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
     });
     expect(annotatedRes.statusCode).toBe(200);
     expect(annotatedRes.rawPayload.subarray(0, 5).toString("ascii")).toBe("%PDF-");
 
-    // Flattened revision export
     const flattenedRes = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}/export?mode=flattened`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
     });
     expect(flattenedRes.statusCode).toBe(200);
     expect(flattenedRes.rawPayload.subarray(0, 5).toString("ascii")).toBe("%PDF-");
   });
 
   it("synchronizes live CRDT annotations over WebSocket between two clients", async () => {
-    const aliceToken = await loginDemo("alice@acme.io");
-    const bobToken = await loginDemo("bob@acme.io");
-
     const docInfoRes = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
     });
-    const aliceActorId = (docInfoRes.json() as { me: { actorId: string } }).me.actorId;
+    const authorActorId = (docInfoRes.json() as { me: { actorId: string } }).me.actorId;
 
-    const aliceTicket = await getWsTicket(aliceToken, sampleDocId);
-    const bobTicket = await getWsTicket(bobToken, sampleDocId);
+    const authorTicket = await getWsTicket(authorToken, sampleDocId);
+    const editorTicket = await getWsTicket(editorToken, sampleDocId);
 
-    const bobDoc = new CollaborativePdfDoc();
-    const bobWs = new WebSocket(wsUrl);
-    await new Promise<void>((resolve) => bobWs.once("open", resolve));
-    bobWs.on("message", (raw) => {
+    const editorDoc = new CollaborativePdfDoc();
+    const editorWs = new WebSocket(wsUrl);
+    await new Promise<void>((resolve) => editorWs.once("open", resolve));
+    editorWs.on("message", (raw) => {
       const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
       const { type, payload } = decodeFrame(new Uint8Array(buf));
       if (type === WS_FRAME.SYNC) {
         const enc = encoding.createEncoder();
         const dec = decoding.createDecoder(payload);
-        syncProtocol.readSyncMessage(dec, enc, bobDoc.doc, "remote");
+        syncProtocol.readSyncMessage(dec, enc, editorDoc.doc, "remote");
       }
     });
-    bobWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: bobTicket }));
+    editorWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: editorTicket }));
 
-    const aliceDoc = new CollaborativePdfDoc();
-    const aliceWs = new WebSocket(wsUrl);
-    await new Promise<void>((resolve) => aliceWs.once("open", resolve));
-    aliceWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: aliceTicket }));
+    const authorDoc = new CollaborativePdfDoc();
+    const authorWs = new WebSocket(wsUrl);
+    await new Promise<void>((resolve) => authorWs.once("open", resolve));
+    authorWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: authorTicket }));
 
     await new Promise<void>((resolve) => setTimeout(resolve, 150));
 
-    // Alice adds a new highlight and ships binary Yjs update over WS
     let updateToSend: Uint8Array = new Uint8Array();
-    aliceDoc.doc.on("update", (u: Uint8Array) => {
+    authorDoc.doc.on("update", (u: Uint8Array) => {
       updateToSend = u;
     });
-    const newAnnId = aliceDoc.addAnnotation({
+    const newAnnId = authorDoc.addAnnotation({
       type: "HIGHLIGHT",
-      authorActorId: aliceActorId,
+      authorActorId,
       color: "#FDA4AF",
       anchor: {
         pdfRevisionId: sampleRevId,
@@ -349,33 +670,35 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
         pageRotation: 0,
         quads: [{ x: 0.1, y: 0.4, w: 0.5, h: 0.03 }],
         textPosition: { startChar: 10, endChar: 45 },
-        textQuote: { exact: "Liability Cap clause", prefix: "", suffix: "" },
+        textQuote: { exact: "Assessment Rubric", prefix: "", suffix: "" },
       },
     });
 
     const enc = encoding.createEncoder();
     syncProtocol.writeUpdate(enc, updateToSend);
-    aliceWs.send(encodeBinaryFrame(WS_FRAME.SYNC, encoding.toUint8Array(enc)));
+    authorWs.send(encodeBinaryFrame(WS_FRAME.SYNC, encoding.toUint8Array(enc)));
 
     await new Promise<void>((resolve) => setTimeout(resolve, 200));
 
-    const bobSnapshot = bobDoc.getSnapshot();
-    expect(bobSnapshot.annotations.some((a) => a.id === newAnnId)).toBe(true);
+    const editorSnapshot = editorDoc.getSnapshot();
+    expect(editorSnapshot.annotations.some((a) => a.id === newAnnId)).toBe(true);
 
-    aliceWs.close();
-    bobWs.close();
+    authorWs.close();
+    editorWs.close();
   });
 
-  it("exposes Railway healthcheck, feature flags, and parses multi-origin CORS config", async () => {
+  it("exposes Railway healthcheck (LRQAS), feature flags, and parses multi-origin CORS config", async () => {
     const res = await app.inject({ method: "GET", url: "/health" });
     expect(res.statusCode).toBe(200);
     const body = res.json() as {
       status: string;
+      platform: string;
       service: string;
       storage: string;
       featureFlags: string;
     };
     expect(body.status).toBe("ok");
+    expect(body.platform).toBe("LRQAS");
     expect(body.service).toBe("api");
     expect(body.storage).toBe("memory");
     expect(body.featureFlags).toBe("defaults");
@@ -398,18 +721,16 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
   });
 
   it("uploads, reads, and range-streams via zero-AWS RailwayBucketStore with SigV4 signing", async () => {
-    // 1. Verify Railway Storage Bucket virtual-hosted URL convention (https://<bucket>.t3.storageapi.dev/<key>)
     const prodBucket = new RailwayBucketStore({
-      bucket: "foliosync-pdfs",
+      bucket: "lrqas-pdfs",
       endpoint: "https://t3.storageapi.dev",
       region: "auto",
       accessKeyId: "test-key",
       secretAccessKey: "test-secret",
     });
     const built = prodBucket.buildObjectUrl("pdfs/test.pdf");
-    expect(built.url.toString()).toBe("https://foliosync-pdfs.t3.storageapi.dev/pdfs/test.pdf");
+    expect(built.url.toString()).toBe("https://lrqas-pdfs.t3.storageapi.dev/pdfs/test.pdf");
 
-    // 2. Round-trip PUT, HEAD, GET, and HTTP 206 Range GET against local HTTP mock
     const storeMap = new Map<string, Buffer>();
     const authHeadersSeen: string[] = [];
     const mockServer = http.createServer((req, res) => {
@@ -485,7 +806,6 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
       expect(ranged.chunk.toString("ascii")).toBe("%PDF-1.7");
       expect(ranged.totalSize).toBe(payload.byteLength);
 
-      // Every request must carry a valid SigV4 Authorization header
       expect(authHeadersSeen.length).toBeGreaterThanOrEqual(4);
       for (const auth of authHeadersSeen) {
         expect(auth).toContain("AWS4-HMAC-SHA256 Credential=rk_test_access/");
@@ -497,59 +817,64 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
   });
 
   it("enforces strict document ACLs, revocable share-link redemption, security headers, and password reset", async () => {
-    // 1. Register an outsider who is NOT a participant on sampleDocId
-    const regRes = await app.inject({
+    // 1. System Admin provisions an unassigned Evaluator who is NOT on sampleDocId
+    const unassignedPw = randomTestPassword();
+    const updatedPw = randomTestPassword();
+    const provRes = await app.inject({
       method: "POST",
-      url: "/api/v1/auth/register",
+      url: "/api/v1/admin/users",
+      headers: { "x-session-token": adminToken },
       payload: {
-        email: "outsider@example.com",
-        password: "InitialPassword123!",
-        fullName: "Elena Outsider",
+        email: "unassigned.eval@lrqas.test",
+        fullName: "Elena Cruz",
+        password: unassignedPw,
+        systemRole: "EVALUATOR",
+        mustChangePassword: false,
       },
     });
-    expect(regRes.statusCode).toBe(201);
-    expect(regRes.headers["x-content-type-options"]).toBe("nosniff");
-    expect(regRes.headers["x-frame-options"]).toBe("DENY");
-    const outsiderToken = (regRes.json() as { sessionToken: string }).sessionToken;
+    expect(provRes.statusCode).toBe(201);
+    expect(provRes.headers["x-content-type-options"]).toBe("nosniff");
+    expect(provRes.headers["x-frame-options"]).toBe("DENY");
 
-    // 2. Outsider must be blocked (403 ACCESS_DENIED) from viewing doc, streaming PDF, or minting WS ticket
+    const unassignedToken = await loginWithPassword("unassigned.eval@lrqas.test", unassignedPw);
+
+    // 2. Unassigned user must be blocked (403 ACCESS_DENIED)
     const deniedDoc = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}`,
-      headers: { "x-session-token": outsiderToken },
+      headers: { "x-session-token": unassignedToken },
     });
     expect(deniedDoc.statusCode).toBe(403);
 
     const deniedFile = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}/revisions/${sampleRevId}/file`,
-      headers: { "x-session-token": outsiderToken },
+      headers: { "x-session-token": unassignedToken },
     });
     expect(deniedFile.statusCode).toBe(403);
 
     const deniedTicket = await app.inject({
       method: "POST",
       url: `/api/v1/documents/${sampleDocId}/ws-ticket`,
-      headers: { "x-session-token": outsiderToken },
+      headers: { "x-session-token": unassignedToken },
     });
     expect(deniedTicket.statusCode).toBe(403);
 
-    // 3. Owner (Alice) mints a revocable VIEWER share link
-    const aliceToken = await loginDemo("alice@acme.io");
+    // 3. Owner (Author) mints a revocable VIEWER share link
     const linkRes = await app.inject({
       method: "POST",
       url: `/api/v1/documents/${sampleDocId}/share-links`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
       payload: { role: "VIEWER", expiresInHours: 24 },
     });
     expect(linkRes.statusCode).toBe(201);
     const { id: linkId, token: shareToken } = linkRes.json() as { id: string; token: string };
 
-    // 4. Outsider redeems the share link and gains VIEWER access
+    // 4. Unassigned evaluator redeems the share link and gains VIEWER access
     const redeemRes = await app.inject({
       method: "POST",
       url: `/api/v1/share-links/${shareToken}/redeem`,
-      headers: { "x-session-token": outsiderToken },
+      headers: { "x-session-token": unassignedToken },
     });
     expect(redeemRes.statusCode).toBe(200);
     expect((redeemRes.json() as { role: string }).role).toBe("VIEWER");
@@ -557,7 +882,7 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     const allowedDoc = await app.inject({
       method: "GET",
       url: `/api/v1/documents/${sampleDocId}`,
-      headers: { "x-session-token": outsiderToken },
+      headers: { "x-session-token": unassignedToken },
     });
     expect(allowedDoc.statusCode).toBe(200);
 
@@ -565,14 +890,14 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     const revokeRes = await app.inject({
       method: "DELETE",
       url: `/api/v1/documents/${sampleDocId}/share-links/${linkId}`,
-      headers: { "x-session-token": aliceToken },
+      headers: { "x-session-token": authorToken },
     });
     expect(revokeRes.statusCode).toBe(200);
 
     const revokedRedeem = await app.inject({
       method: "POST",
       url: `/api/v1/share-links/${shareToken}/redeem`,
-      headers: { "x-session-token": outsiderToken },
+      headers: { "x-session-token": unassignedToken },
     });
     expect(revokedRedeem.statusCode).toBe(404);
 
@@ -580,7 +905,7 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     const resetReq = await app.inject({
       method: "POST",
       url: "/api/v1/auth/password-reset/request",
-      payload: { email: "outsider@example.com" },
+      payload: { email: "unassigned.eval@lrqas.test" },
     });
     expect(resetReq.statusCode).toBe(200);
     const { devResetToken } = resetReq.json() as { devResetToken: string };
@@ -589,29 +914,26 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     const confirmRes = await app.inject({
       method: "POST",
       url: "/api/v1/auth/password-reset/confirm",
-      payload: { token: devResetToken, newPassword: "UpdatedPassword456!" },
+      payload: { token: devResetToken, newPassword: updatedPw },
     });
     expect(confirmRes.statusCode).toBe(200);
 
-    // Old session must be revoked
     const staleMe = await app.inject({
       method: "GET",
       url: "/api/v1/auth/me",
-      headers: { "x-session-token": outsiderToken },
+      headers: { "x-session-token": unassignedToken },
     });
     expect(staleMe.statusCode).toBe(401);
 
-    // Login with new password succeeds
     const newLogin = await app.inject({
       method: "POST",
       url: "/api/v1/auth/login",
-      payload: { email: "outsider@example.com", password: "UpdatedPassword456!" },
+      payload: { email: "unassigned.eval@lrqas.test", password: updatedPw },
     });
     expect(newLogin.statusCode).toBe(200);
   });
 
   it("strips dangerous PDF JavaScript triggers and enforces distributed lock exclusivity", async () => {
-    // 1. Verify PDF catalog JavaScript / OpenAction stripping
     const pdf = await PDFDocument.create();
     pdf.addPage([612, 792]);
     pdf.catalog.set(PDFName.of("OpenAction"), pdf.context.obj({ S: PDFName.of("JavaScript") }));
@@ -620,7 +942,6 @@ describe("Collaborative PDF Platform Integration, Privacy & OCC Concurrency", ()
     expect(stripped).toBe(true);
     expect(pdf.catalog.has(PDFName.of("OpenAction"))).toBe(false);
 
-    // 2. Verify distributed compaction mutex blocks concurrent acquisition until released
     const lock = new MemoryDistributedLock();
     const releaseA = await lock.acquire("doc:test:compact_lock", 5000);
     expect(releaseA).not.toBeNull();

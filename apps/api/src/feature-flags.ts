@@ -3,7 +3,6 @@ import { flags, type Context } from "railway";
 export interface EvaluatedPlatformFlags {
   strictBlindReviewEnabled: boolean;
   flattenedPdfExportEnabled: boolean;
-  demoAccountsEnabled: boolean;
   maxConcurrentEditors: number;
 }
 
@@ -42,13 +41,10 @@ export class RailwayFeatureFlagsService {
   }
 
   evaluateAll(ctx?: Context): EvaluatedPlatformFlags {
-    const defaultDemoEnabled = process.env.SEED_DEMO_DATA !== "false";
-
     if (this.provider !== "railway-flags") {
       return {
         strictBlindReviewEnabled: true,
         flattenedPdfExportEnabled: true,
-        demoAccountsEnabled: defaultDemoEnabled,
         maxConcurrentEditors: 100,
       };
     }
@@ -56,7 +52,6 @@ export class RailwayFeatureFlagsService {
     return {
       strictBlindReviewEnabled: flags.getBoolean("strict-blind-review-enabled", ctx, true),
       flattenedPdfExportEnabled: flags.getBoolean("flattened-pdf-export-enabled", ctx, true),
-      demoAccountsEnabled: flags.getBoolean("demo-accounts-enabled", ctx, defaultDemoEnabled),
       maxConcurrentEditors: flags.getNumber("max-concurrent-editors", ctx, 100),
     };
   }

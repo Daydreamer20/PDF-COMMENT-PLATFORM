@@ -152,6 +152,16 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
 CREATE INDEX IF NOT EXISTS idx_pw_reset_user ON password_reset_tokens(user_id);
 `,
   },
+  {
+    version: "0003_lrqas_system_roles",
+    description: "Add LRQAS system_role (SYSTEM_ADMIN, EVALUATOR, AUTHOR, EDITOR), is_active, and must_change_password columns to users",
+    sql: `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS system_role TEXT NOT NULL DEFAULT 'EVALUATOR';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS idx_users_system_role ON users(system_role);
+`,
+  },
 ];
 
 export interface MigrationExecutor {

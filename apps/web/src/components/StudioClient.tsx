@@ -29,14 +29,21 @@ import {
 } from "@pdf-collab/crdt-schema";
 import {
   canAnnotate,
+  defaultDocumentRoleForSystemRole,
   HIGHLIGHT_COLORS,
+  SYSTEM_ROLE_LABELS,
   type AnonymityPolicy,
   type HybridPdfAnchor,
   type PrivacyMode,
   type ProjectedActorProfile,
   type SuggestionOperation,
 } from "@pdf-collab/shared-types";
-import { apiClient, buildAuthHeaders, type DocumentDetailResponse } from "@/lib/api-client";
+import {
+  apiClient,
+  buildAuthHeaders,
+  type DirectoryUserRecord,
+  type DocumentDetailResponse,
+} from "@/lib/api-client";
 import { CollaborativeSessionClient, type ConnectionState } from "@/lib/collab-client";
 import { useStudioStore } from "@/lib/studio-store";
 import { InspectorSidebar } from "./InspectorSidebar";
@@ -73,10 +80,19 @@ export function StudioClient({ documentId }: { documentId: string }) {
   // Export & Share dropdowns
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [directoryUsers, setDirectoryUsers] = useState<DirectoryUserRecord[]>([]);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"EDITOR" | "COMMENTER" | "VIEWER">("COMMENTER");
   const [shareLinkRole, setShareLinkRole] = useState<"EDITOR" | "COMMENTER" | "VIEWER">("COMMENTER");
   const [generatedShareUrl, setGeneratedShareUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!showShareModal || docMeta?.me.role !== "OWNER") return;
+    apiClient
+      .listDirectoryUsers()
+      .then((res) => setDirectoryUsers(res.users))
+      .catch(() => setDirectoryUsers([]));
+  }, [showShareModal, docMeta?.me.role]);
 
   const sessionRef = useRef<CollaborativeSessionClient | null>(null);
   const visiblePagesRef = useRef<Set<number>>(new Set([0]));
@@ -517,7 +533,9 @@ export function StudioClient({ documentId }: { documentId: string }) {
                 {connState === "CONNECTED" ? "Live Yjs Sync" : connState}
               </span>
               <span>·</span>
-              <span>Role: {docMeta.me.role}</span>
+              <span>
+                {SYSTEM_ROLE_LABELS[docMeta.me.systemRole]} ({docMeta.me.role})
+              </span>
               {anonymityPolicy === "STRICT_BLIND_REVIEW" && (
                 <>
                   <span>·</span>
@@ -1103,24 +1121,49 @@ export function StudioClient({ documentId }: { documentId: string }) {
                       inviteRole
                     );
                     setInviteEmail("");
-                    pushToast({ tone: "success", title: "Collaborator role updated" });
+                    pushToast({ tone: "success", title: "Reviewer assigned to learning resource" });
                   } catch (err) {
                     pushToast({
                       tone: "error",
-                      title: "Invite failed",
+                      title: "Assignment failed",
                       detail: err instanceof Error ? err.message : undefined,
                     });
                   }
                 }}
-                className="mt-4 space-y-2 border-t border-slate-100 pt-4"
+                className="mt-4 space-y-2.5 border-t border-slate-100 pt-4"
               >
-                <div className="text-xs font-semibold text-slate-800">Assign Collaborator Role</div>
+                <div className="text-xs font-semibold text-slate-800">
+                  Assign LRQAS Personnel (Evaluator, Author, Editor)
+                </div>
+
+                {directoryUsers.length > 0 && (
+                  <select
+                    value={directoryUsers.some((u) => u.email === inviteEmail) ? inviteEmail : ""}
+                    onChange={(e) => {
+                      const chosen = directoryUsers.find((u) => u.email === e.target.value);
+                      if (chosen) {
+                        setInviteEmail(chosen.email);
+                        const defRole = defaultDocumentRoleForSystemRole(chosen.systemRole);
+                        setInviteRole(defRole === "OWNER" ? "EDITOR" : defRole);
+                      }
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
+                  >
+                    <option value="">Select from provisioned LRQAS directory…</option>
+                    {directoryUsers.map((u) => (
+                      <option key={u.id} value={u.email}>
+                        {u.fullName} — {SYSTEM_ROLE_LABELS[u.systemRole]} ({u.email})
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <div className="flex gap-2">
                   <input
                     type="email"
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
-                    placeholder="user@acme.io"
+                    placeholder="name@institution.edu"
                     className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
                   />
                   <select
@@ -1136,9 +1179,9 @@ export function StudioClient({ documentId }: { documentId: string }) {
                   </select>
                   <button
                     type="submit"
-                    className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                    className="rounded-lg bg-[#0f294a] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#173c6b]"
                   >
-                    Save
+                    Assign
                   </button>
                 </div>
               </form>

@@ -1,6 +1,7 @@
 /**
- * k6 WebSocket Concurrency & Live Presence Load Test
- * Usage: k6 run -e API_URL=http://127.0.0.1:4000 -e DOC_ID=<uuid> infra/k6/ws-load-test.js
+ * k6 WebSocket Concurrency & Live Presence Load Test (Production Credentials via Env)
+ * Usage:
+ *   k6 run -e API_URL=https://<api> -e TEST_EMAIL=... -e TEST_PASSWORD=... -e DOC_ID=<uuid> infra/k6/ws-load-test.js
  */
 import http from "k6/http";
 import ws from "k6/ws";
@@ -18,7 +19,9 @@ export const options = {
   },
 };
 
-const API_URL = __ENV.API_URL || "http://127.0.0.1:4000";
+const API_URL = __ENV.API_URL || "";
+const TEST_EMAIL = __ENV.TEST_EMAIL || "";
+const TEST_PASSWORD = __ENV.TEST_PASSWORD || "";
 const DOC_ID = __ENV.DOC_ID || "";
 
 function encodeJsonFrame(frameType, obj) {
@@ -32,13 +35,16 @@ function encodeJsonFrame(frameType, obj) {
 }
 
 export default function () {
-  const emails = ["alice@acme.io", "bob@acme.io", "aaron@acme.io"];
-  const email = emails[__VU % emails.length];
+  if (!API_URL || !TEST_EMAIL || !TEST_PASSWORD) {
+    throw new Error("Set API_URL, TEST_EMAIL, and TEST_PASSWORD via k6 -e flags.");
+  }
 
-  const loginRes = http.post(`${API_URL}/api/v1/auth/demo-login`, JSON.stringify({ email }), {
-    headers: { "Content-Type": "application/json" },
-  });
-  check(loginRes, { "demo login 200": (r) => r.status === 200 });
+  const loginRes = http.post(
+    `${API_URL}/api/v1/auth/login`,
+    JSON.stringify({ email: TEST_EMAIL, password: TEST_PASSWORD }),
+    { headers: { "Content-Type": "application/json" } }
+  );
+  check(loginRes, { "login 200": (r) => r.status === 200 });
   const token = loginRes.json("sessionToken");
 
   let docId = DOC_ID;
@@ -61,7 +67,6 @@ export default function () {
     socket.on("open", () => {
       socket.sendBinary(encodeJsonFrame(0x03, { ticket }));
 
-      // Stream 20 Hz presence cursors for 10 seconds
       let step = 0;
       socket.setInterval(() => {
         step += 1;
@@ -69,8 +74,8 @@ export default function () {
           encodeJsonFrame(0x01, {
             actorId: "self",
             pageIndex: step % 3,
-            normX: (0.1 + (step * 0.03) % 0.8),
-            normY: (0.15 + (step * 0.02) % 0.7),
+            normX: 0.1 + ((step * 0.03) % 0.8),
+            normY: 0.15 + ((step * 0.02) % 0.7),
             activeTool: "SELECT",
             viewportPages: [0, 2],
             idle: false,

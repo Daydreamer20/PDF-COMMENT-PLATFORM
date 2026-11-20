@@ -10,21 +10,20 @@ import {
   RedisTicketStore,
 } from "@pdf-collab/sync-gateway";
 import { createApiApp } from "./app.js";
+import { bootstrapSystemAdminFromEnv } from "./bootstrap-admin.js";
 import { RailwayFeatureFlagsService } from "./feature-flags.js";
 import { NoopPdfIngestQueue, RedisPdfIngestQueue } from "./pdf-queue.js";
 import { MemoryRateLimiter, RedisRateLimiter } from "./rate-limit.js";
-import { seedDemoWorkspace } from "./seed.js";
 import { createObjectStoreFromEnv } from "./storage.js";
 
 /**
- * Production API Control Plane entrypoint (100% Railway-native).
+ * LRQAS Production API Control Plane entrypoint (100% Railway-native, zero mock data).
  */
 async function main() {
   const port = Number(process.env.PORT ?? process.env.API_PORT ?? 4000);
   const host = process.env.HOST ?? "0.0.0.0";
   const redisUrl = process.env.REDIS_URL;
   const embedSync = process.env.EMBED_SYNC_GATEWAY === "true";
-  const shouldSeed = process.env.SEED_DEMO_DATA !== "false";
   const enablePdfWorkerQueue =
     Boolean(redisUrl) && process.env.PDF_WORKER_QUEUE_ENABLED === "true";
 
@@ -50,9 +49,8 @@ async function main() {
   const featureFlags = new RailwayFeatureFlagsService();
   await featureFlags.init();
 
-  if (shouldSeed) {
-    await seedDemoWorkspace(conn.db, objectStore);
-  }
+  // Optional one-time initial System Admin creation strictly from runtime env vars
+  await bootstrapSystemAdminFromEnv(conn.db);
 
   let wsPublicUrl = process.env.WS_PUBLIC_URL;
   if (!wsPublicUrl && embedSync && process.env.RAILWAY_PUBLIC_DOMAIN) {
@@ -88,14 +86,14 @@ async function main() {
 
   await app.listen({ port, host });
   console.log(
-    `[api] listening on http://${host}:${port} (db=${conn.driver}, storage=${objectStore.driver}, pdfQueue=${pdfQueue.enabled ? "redis" : "inline"}, flags=${featureFlags.activeProvider}, embeddedSync=${embedSync})`
+    `[lrqas-api] listening on http://${host}:${port} (db=${conn.driver}, storage=${objectStore.driver}, pdfQueue=${pdfQueue.enabled ? "redis" : "inline"}, flags=${featureFlags.activeProvider}, embeddedSync=${embedSync})`
   );
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[api] received ${signal}, shutting down cleanly...`);
+    console.log(`[lrqas-api] received ${signal}, shutting down cleanly...`);
     featureFlags.close();
     if (embeddedGateway) {
       await embeddedGateway.stop();
@@ -114,6 +112,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[api] fatal error:", err);
+  console.error("[lrqas-api] fatal error:", err);
   process.exit(1);
 });

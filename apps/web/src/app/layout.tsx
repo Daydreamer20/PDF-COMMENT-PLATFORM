@@ -4,9 +4,9 @@ import "./globals.css";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "FolioSync — Real-Time Collaborative PDF Studio",
+  title: "LRQAS — Learning Resource Quality Assurance System",
   description:
-    "CRDT-synchronized PDF highlighting, threaded review, competing change suggestions, and zero-leakage initials anonymity.",
+    "Institutional platform for collaborative learning resource PDF evaluation, blind peer review, editorial governance, and controlled revision approval.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -18,7 +18,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     ""
   ).replace(/\/+$/, "");
 
-  const configScript = `window.__FOLIOSYNC_CONFIG__=${JSON.stringify({ apiUrl: runtimeApiUrl })};`;
+  const configScript = `window.__LRQAS_CONFIG__=${JSON.stringify({ apiUrl: runtimeApiUrl })};`;
 
   return (
     <html lang="en">

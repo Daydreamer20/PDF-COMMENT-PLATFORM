@@ -1,9 +1,9 @@
 import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { type AppDb, eq, sessions, users } from "@pdf-collab/db";
-import type { PrivacyMode } from "@pdf-collab/shared-types";
+import type { PrivacyMode, SystemRole } from "@pdf-collab/shared-types";
 
-export const SESSION_COOKIE_NAME = "pdfcollab_session";
+export const SESSION_COOKIE_NAME = "lrqas_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface AuthenticatedUser {
@@ -11,6 +11,9 @@ export interface AuthenticatedUser {
   email: string;
   fullName: string;
   avatarUrl: string | null;
+  systemRole: SystemRole;
+  isActive: boolean;
+  mustChangePassword: boolean;
   defaultPrivacyMode: PrivacyMode;
 }
 
@@ -29,7 +32,10 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(actual, expected);
 }
 
-export async function createSession(db: AppDb, userId: string): Promise<{ sessionId: string; expiresAt: Date }> {
+export async function createSession(
+  db: AppDb,
+  userId: string
+): Promise<{ sessionId: string; expiresAt: Date }> {
   const sessionId = crypto.randomBytes(32).toString("base64url");
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   await db.insert(sessions).values({
@@ -52,8 +58,6 @@ function resolveCookieSettings(): { sameSite: "lax" | "none" | "strict"; secure:
   if (configured === "lax") {
     return { sameSite: "lax", secure: isProd };
   }
-  // On Railway, separate *.up.railway.app services are cross-site HTTPS origins,
-  // so SameSite=None; Secure is required for HttpOnly session cookies.
   return isProd ? { sameSite: "none", secure: true } : { sameSite: "lax", secure: false };
 }
 
@@ -96,6 +100,9 @@ export async function resolveSessionUser(
       email: users.email,
       fullName: users.fullName,
       avatarUrl: users.avatarUrl,
+      systemRole: users.systemRole,
+      isActive: users.isActive,
+      mustChangePassword: users.mustChangePassword,
       defaultPrivacyMode: users.defaultPrivacyMode,
     })
     .from(sessions)
@@ -105,7 +112,7 @@ export async function resolveSessionUser(
 
   const row = rows[0];
   if (!row) return null;
-  if (new Date(row.expiresAt).getTime() < Date.now()) {
+  if (!row.isActive || new Date(row.expiresAt).getTime() < Date.now()) {
     await db.delete(sessions).where(eq(sessions.id, sessionId));
     return null;
   }
@@ -115,6 +122,9 @@ export async function resolveSessionUser(
     email: row.email,
     fullName: row.fullName,
     avatarUrl: row.avatarUrl,
+    systemRole: (row.systemRole as SystemRole) ?? "EVALUATOR",
+    isActive: row.isActive,
+    mustChangePassword: row.mustChangePassword,
     defaultPrivacyMode: (row.defaultPrivacyMode as PrivacyMode) ?? "FULL_NAME",
   };
 }

@@ -108,7 +108,7 @@ export class CollaborativeSessionClient {
 
     // Offline resilience via IndexedDB
     if (typeof window !== "undefined") {
-      this.idb = new IndexeddbPersistence(`foliosync-doc-${documentId}`, this.crdt.doc);
+      this.idb = new IndexeddbPersistence(`lrqas-doc-${documentId}`, this.crdt.doc);
       this.idb.on("synced", () => {
         this.callbacks.onCrdtStateChange(this.crdt.getSnapshot());
       });

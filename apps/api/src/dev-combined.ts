@@ -2,20 +2,21 @@ import path from "node:path";
 import { createDbConnection } from "@pdf-collab/db";
 import {
   MemoryBackplane,
+  MemoryDistributedLock,
   MemoryTicketStore,
   PdfSyncGateway,
   RedisBackplane,
+  RedisDistributedLock,
   RedisTicketStore,
 } from "@pdf-collab/sync-gateway";
 import { createApiApp } from "./app.js";
-import { seedDemoWorkspace } from "./seed.js";
+import { bootstrapSystemAdminFromEnv } from "./bootstrap-admin.js";
 import { LocalFsObjectStore } from "./storage.js";
 
 /**
- * Combined local development runner: starts Core API (:4000) and Sync Gateway (:4001)
- * sharing a single embedded PGlite / PostgreSQL instance and in-memory/Redis backplane.
- * For horizontally scaled production, run apps/api/src/server.ts and
- * apps/sync-gateway/src/server.ts independently with DATABASE_URL and REDIS_URL.
+ * Combined local development runner: starts Core API (:4000) and Sync Gateway (:4001).
+ * Set BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD in your local shell to
+ * provision your initial System Administrator account (no hardcoded credentials).
  */
 async function main() {
   const apiPort = Number(process.env.API_PORT ?? 4000);
@@ -30,13 +31,17 @@ async function main() {
   const objectStore = new LocalFsObjectStore(path.join(dataDir, "blobs"));
   const ticketStore = redisUrl ? new RedisTicketStore(redisUrl) : new MemoryTicketStore();
   const backplane = redisUrl ? new RedisBackplane(redisUrl) : new MemoryBackplane();
+  const distributedLock = redisUrl
+    ? new RedisDistributedLock(redisUrl)
+    : new MemoryDistributedLock();
 
-  const seeded = await seedDemoWorkspace(conn.db, objectStore);
+  await bootstrapSystemAdminFromEnv(conn.db);
 
   const gateway = new PdfSyncGateway({
     db: conn.db,
     ticketStore,
     backplane,
+    distributedLock,
   });
   const boundWsPort = await gateway.start({ port: syncPort, host });
 
@@ -47,19 +52,18 @@ async function main() {
     ticketStore,
     backplane,
     wsPublicUrl,
+    dbDriver: conn.driver,
   });
 
   await app.listen({ port: apiPort, host });
   console.log(
-    `[pdf-collab] API running at http://${host}:${apiPort} | Sync WS at ${wsPublicUrl}`
-  );
-  console.log(
-    `[pdf-collab] DB driver=${conn.driver} | Seeded Sample Document ID: ${seeded.documentId}`
+    `[lrqas] API running at http://${host}:${apiPort} | Sync WS at ${wsPublicUrl} (db=${conn.driver})`
   );
 
   const shutdown = async () => {
     await app.close();
     await gateway.stop();
+    await distributedLock.close();
     await ticketStore.close();
     await backplane.close();
     await conn.close();
@@ -70,6 +74,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[pdf-collab] startup failed:", err);
+  console.error("[lrqas] startup failed:", err);
   process.exit(1);
 });
