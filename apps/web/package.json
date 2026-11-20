@@ -1,0 +1,40 @@
+{
+  "name": "@pdf-collab/web",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "copy-pdf-worker": "node scripts/copy-pdf-worker.mjs",
+    "dev": "node scripts/copy-pdf-worker.mjs && next dev --port 3000",
+    "build": "node scripts/copy-pdf-worker.mjs && next build",
+    "start": "next start --port 3000",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "clean": "node -e \"require('fs').rmSync('.next',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/instrumentation": "^0.57.2",
+    "@pdf-collab/crdt-schema": "workspace:*",
+    "@pdf-collab/shared-types": "workspace:*",
+    "@vercel/otel": "^1.11.0",
+    "lib0": "^0.2.104",
+    "lucide-react": "^0.475.0",
+    "next": "^15.2.4",
+    "pdfjs-dist": "^4.10.38",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "y-indexeddb": "^9.0.12",
+    "y-protocols": "^1.0.6",
+    "yjs": "^13.6.24",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.0.9",
+    "@types/node": "^22.13.10",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

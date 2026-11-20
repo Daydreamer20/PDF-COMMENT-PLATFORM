@@ -1,0 +1,16 @@
+.git
+.gitignore
+.data
+.turbo
+node_modules
+**/node_modules
+**/.next
+**/dist
+coverage
+*.log
+.env
+.env.*
+!.env.example
+README.md
+DEPLOY_RAILWAY.md
+infra/k6

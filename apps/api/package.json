@@ -1,0 +1,46 @@
+{
+  "name": "@pdf-collab/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev": "tsx watch src/server.ts",
+    "dev:combined": "tsx watch src/dev-combined.ts",
+    "start": "node dist/server.js",
+    "start:combined": "node dist/dev-combined.js",
+    "test": "vitest run",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/cors": "^11.0.1",
+    "@fastify/multipart": "^9.0.3",
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.56.1",
+    "@opentelemetry/instrumentation": "^0.57.2",
+    "@opentelemetry/sdk-node": "^0.57.2",
+    "@pdf-collab/crdt-schema": "workspace:*",
+    "@pdf-collab/db": "workspace:*",
+    "@pdf-collab/shared-types": "workspace:*",
+    "@pdf-collab/sync-gateway": "workspace:*",
+    "fastify": "^5.2.2",
+    "pdf-lib": "^1.17.1",
+    "railway": "^3.17.0",
+    "yjs": "^13.6.24",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/ws": "^8.18.1",
+    "lib0": "^0.2.104",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "ws": "^8.18.1",
+    "y-protocols": "^1.0.6"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "pdf-collab-platform",
+  "private": true,
+  "packageManager": "pnpm@10.33.4",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "turbo run dev --parallel",
+    "dev:backend": "pnpm --filter @pdf-collab/api dev:combined",
+    "dev:web": "pnpm --filter @pdf-collab/web dev",
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "test:integration": "pnpm --filter @pdf-collab/api test",
+    "railway:plan": "railway config plan",
+    "railway:validate": "tsx -e \"import('./.railway/railway.ts').then(() => console.log('Railway IaC loaded OK'))\"",
+    "clean": "turbo run clean"
+  },
+  "dependencies": {
+    "railway": "^3.17.0"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
