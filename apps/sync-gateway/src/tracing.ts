@@ -1,3 +1,4 @@
+import { DiagConsoleLogger, DiagLogLevel, diag } from "@opentelemetry/api";
 import { getNodeAutoInstrumentations } from "@opentelemetry/auto-instrumentations-node";
 import { NodeSDK } from "@opentelemetry/sdk-node";
 
@@ -13,6 +14,8 @@ const tracingActive = Boolean(
 let sdk: NodeSDK | null = null;
 
 if (tracingActive) {
+  diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN);
+
   sdk = new NodeSDK({
     instrumentations: [
       getNodeAutoInstrumentations({
@@ -25,7 +28,7 @@ if (tracingActive) {
 
   sdk.start();
   console.log(
-    `[tracing] OpenTelemetry SDK active (service=${process.env.OTEL_SERVICE_NAME ?? "sync-gateway"})`
+    `[tracing] OpenTelemetry SDK active (service=${process.env.OTEL_SERVICE_NAME ?? "sync-gateway"}, protocol=${process.env.OTEL_EXPORTER_OTLP_PROTOCOL ?? "default"})`
   );
 
   const shutdownTracing = () => {

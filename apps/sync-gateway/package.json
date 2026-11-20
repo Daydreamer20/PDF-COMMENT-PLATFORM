@@ -20,10 +20,10 @@
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
   },
   "dependencies": {
-    "@opentelemetry/api": "1.9.0",
-    "@opentelemetry/auto-instrumentations-node": "^0.56.1",
-    "@opentelemetry/instrumentation": "^0.57.2",
-    "@opentelemetry/sdk-node": "^0.57.2",
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/auto-instrumentations-node": "^0.83.1",
+    "@opentelemetry/instrumentation": "^0.301.2",
+    "@opentelemetry/sdk-node": "^0.301.2",
     "@pdf-collab/crdt-schema": "workspace:*",
     "@pdf-collab/db": "workspace:*",
     "@pdf-collab/shared-types": "workspace:*",
