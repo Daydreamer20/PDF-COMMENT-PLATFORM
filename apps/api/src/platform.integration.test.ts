@@ -718,6 +718,20 @@ describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurren
     ]);
     expect(parseCorsOriginEnv("*")).toBe(true);
     expect(parseCorsOriginEnv(undefined)).toBe(true);
+
+    // Verify CORS preflight explicitly allows PATCH and DELETE cross-origin requests
+    const patchPreflight = await app.inject({
+      method: "OPTIONS",
+      url: `/api/v1/documents/${sampleDocId}/me/privacy`,
+      headers: {
+        origin: "https://web-production-46171a79.up.railway.app",
+        "access-control-request-method": "PATCH",
+        "access-control-request-headers": "content-type,x-session-token",
+      },
+    });
+    expect(patchPreflight.statusCode).toBe(204);
+    expect(String(patchPreflight.headers["access-control-allow-methods"])).toContain("PATCH");
+    expect(String(patchPreflight.headers["access-control-allow-methods"])).toContain("DELETE");
   });
 
   it("uploads, reads, and range-streams via zero-AWS RailwayBucketStore with SigV4 signing", async () => {

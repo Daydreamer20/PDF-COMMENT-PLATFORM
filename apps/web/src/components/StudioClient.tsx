@@ -839,6 +839,8 @@ export function StudioClient({ documentId }: { documentId: string }) {
                   title={`Jump to page (1–${pageCount})`}
                 >
                   <input
+                    id="lrqas-page-jump"
+                    name="pageJump"
                     type="text"
                     inputMode="numeric"
                     aria-label="Jump to page"
@@ -941,15 +943,23 @@ export function StudioClient({ documentId }: { documentId: string }) {
           onRejectSuggestion={handleRejectSuggestion}
           onRebaseSuggestion={handleRebaseSuggestion}
           onChangeAnonymityPolicy={async (policy) => {
-            await apiClient.updateAnonymityPolicy(docMeta.document.id, policy);
-            setAnonymityPolicy(policy);
-            pushToast({
-              tone: "success",
-              title:
-                policy === "STRICT_BLIND_REVIEW"
-                  ? "Strict Blind Review enforced for all participants"
-                  : "Standard per-user privacy mode restored",
-            });
+            try {
+              await apiClient.updateAnonymityPolicy(docMeta.document.id, policy);
+              setAnonymityPolicy(policy);
+              pushToast({
+                tone: "success",
+                title:
+                  policy === "STRICT_BLIND_REVIEW"
+                    ? "Strict Blind Review enforced for all participants"
+                    : "Standard per-user privacy mode restored",
+              });
+            } catch (err) {
+              pushToast({
+                tone: "error",
+                title: "Could not update anonymity policy",
+                detail: err instanceof Error ? err.message : undefined,
+              });
+            }
           }}
         />
       </div>
@@ -1160,6 +1170,9 @@ export function StudioClient({ documentId }: { documentId: string }) {
                 </div>
                 <div className="flex items-center gap-2">
                   <select
+                    id="lrqas-share-link-role"
+                    name="shareLinkRole"
+                    aria-label="Share link role"
                     value={shareLinkRole}
                     onChange={(e) =>
                       setShareLinkRole(e.target.value as "EDITOR" | "COMMENTER" | "VIEWER")
@@ -1202,6 +1215,9 @@ export function StudioClient({ documentId }: { documentId: string }) {
                 {generatedShareUrl && (
                   <div className="flex items-center gap-2 pt-1">
                     <input
+                      id="lrqas-generated-share-url"
+                      name="generatedShareUrl"
+                      aria-label="Generated share URL"
                       readOnly
                       value={generatedShareUrl}
                       className="flex-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-emerald-900"
@@ -1255,6 +1271,9 @@ export function StudioClient({ documentId }: { documentId: string }) {
 
                 {directoryUsers.length > 0 && (
                   <select
+                    id="lrqas-directory-picker"
+                    name="directoryPicker"
+                    aria-label="Select LRQAS user from directory"
                     value={directoryUsers.some((u) => u.email === inviteEmail) ? inviteEmail : ""}
                     onChange={(e) => {
                       const chosen = directoryUsers.find((u) => u.email === e.target.value);
@@ -1277,6 +1296,9 @@ export function StudioClient({ documentId }: { documentId: string }) {
 
                 <div className="flex gap-2">
                   <input
+                    id="lrqas-invite-email"
+                    name="inviteEmail"
+                    aria-label="Collaborator email address"
                     type="email"
                     value={inviteEmail}
                     onChange={(e) => setInviteEmail(e.target.value)}
@@ -1284,6 +1306,9 @@ export function StudioClient({ documentId }: { documentId: string }) {
                     className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
                   />
                   <select
+                    id="lrqas-invite-role"
+                    name="inviteRole"
+                    aria-label="Collaborator document role"
                     value={inviteRole}
                     onChange={(e) =>
                       setInviteRole(e.target.value as "EDITOR" | "COMMENTER" | "VIEWER")

@@ -111,6 +111,9 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
   await app.register(cors, {
     origin: options.corsOrigin ?? parseCorsOriginEnv(process.env.CORS_ORIGIN),
     credentials: true,
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "x-session-token", "Range"],
+    maxAge: 86400,
     exposedHeaders: [
       "Accept-Ranges",
       "Content-Range",
