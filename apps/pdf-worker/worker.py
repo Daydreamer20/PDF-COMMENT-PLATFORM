@@ -25,8 +25,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-import pymupdf as fitz  # PyMuPDF
-import pikepdf
+import pymupdf as fitz
+import pikepdf  # type: ignore[import-not-found]
 
 QUEUE_KEY = "foliosync:pdf:ingest"
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -186,7 +186,8 @@ def extract_page_geometry_and_text(pdf_path: Path) -> list[dict[str, Any]]:
     """Extracts page CropBox dimensions, word counts, and perceptual+text SHA-256 hashes."""
     pages_meta: list[dict[str, Any]] = []
     with fitz.open(pdf_path) as doc:
-        for idx, page in enumerate(doc):
+        for idx, page_obj in enumerate(doc):
+            page: Any = page_obj
             rect = page.rect
             words = page.get_text("words")
             # Visual thumbnail + extracted text fingerprint accurately detects both text
@@ -194,14 +195,14 @@ def extract_page_geometry_and_text(pdf_path: Path) -> list[dict[str, Any]]:
             pix = page.get_pixmap(dpi=36, colorspace=fitz.csGRAY, alpha=False)
             h = hashlib.sha256()
             h.update(f"{round(rect.width)}x{round(rect.height)}:{page.rotation}:".encode("utf-8"))
-            h.update(page.get_text("text").encode("utf-8"))
-            h.update(pix.samples)
+            h.update(str(page.get_text("text")).encode("utf-8"))
+            h.update(bytes(pix.samples))
             pages_meta.append(
                 {
                     "pageIndex": idx,
-                    "width": rect.width,
-                    "height": rect.height,
-                    "rotation": page.rotation,
+                    "width": float(rect.width),
+                    "height": float(rect.height),
+                    "rotation": int(page.rotation),
                     "wordCount": len(words),
                     "pageHash": h.hexdigest(),
                 }
@@ -315,13 +316,17 @@ def run_worker_daemon() -> None:
     import time
     import psycopg
     import redis
+    from redis.exceptions import (
+        ConnectionError as RedisConnectionError,
+        TimeoutError as RedisTimeoutError,
+    )
 
     redis_url = os.environ["REDIS_URL"]
     database_url = os.environ["DATABASE_URL"]
 
     # socket_timeout (15s) must exceed brpop timeout (5s); health_check_interval keeps
     # Railway private-network TCP sockets healthy across idle periods.
-    r = redis.from_url(
+    r: Any = redis.from_url(
         redis_url,
         decode_responses=True,
         socket_connect_timeout=10,
@@ -342,8 +347,8 @@ def run_worker_daemon() -> None:
     print(f"[pdf-worker] Listening on Railway Redis queue '{QUEUE_KEY}'...", flush=True)
     while running:
         try:
-            item = r.brpop(QUEUE_KEY, timeout=5)
-        except (redis.exceptions.TimeoutError, redis.exceptions.ConnectionError) as net_err:
+            item: Any = r.brpop([QUEUE_KEY], timeout=5)
+        except (RedisTimeoutError, RedisConnectionError) as net_err:
             print(f"[pdf-worker] Redis poll transient error ({net_err}); retrying in 2s...", flush=True)
             time.sleep(2)
             continue

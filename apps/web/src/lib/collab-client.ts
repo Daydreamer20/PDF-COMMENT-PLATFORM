@@ -2,7 +2,6 @@ import * as decoding from "lib0/decoding";
 import * as encoding from "lib0/encoding";
 import { IndexeddbPersistence } from "y-indexeddb";
 import * as syncProtocol from "y-protocols/sync";
-import * as Y from "yjs";
 import { CollaborativePdfDoc, type DocumentCrdtState } from "@pdf-collab/crdt-schema";
 import {
   decodeFrame,
@@ -15,7 +14,6 @@ import {
   type DirectoryEvent,
   type NormalizedQuad,
   type PresenceCursorPayload,
-  type PrivacyMode,
   type ProjectedActorProfile,
 } from "@pdf-collab/shared-types";
 import { apiClient } from "./api-client";

@@ -46,7 +46,11 @@ import {
   type DirectoryUserRecord,
   type DocumentDetailResponse,
 } from "@/lib/api-client";
-import { CollaborativeSessionClient, type ConnectionState } from "@/lib/collab-client";
+import {
+  CollaborativeSessionClient,
+  RemoteCursorBus,
+  type ConnectionState,
+} from "@/lib/collab-client";
 import { useStudioStore } from "@/lib/studio-store";
 import { InspectorSidebar } from "./InspectorSidebar";
 import { PdfPageCanvas } from "./PdfPageCanvas";
@@ -55,6 +59,9 @@ import { RevisionsModal } from "./RevisionsModal";
 export function StudioClient({ documentId }: { documentId: string }) {
   const router = useRouter();
   const [docMeta, setDocMeta] = useState<DocumentDetailResponse | null>(null);
+  const docMetaRef = useRef<DocumentDetailResponse | null>(null);
+  docMetaRef.current = docMeta;
+
   const [revisions, setRevisions] = useState<RevisionSummary[]>([]);
   const [viewingRevisionId, setViewingRevisionId] = useState<string>("");
   const [pageRevisionOverrides, setPageRevisionOverrides] = useState<Record<number, string>>({});
@@ -73,6 +80,13 @@ export function StudioClient({ documentId }: { documentId: string }) {
   const loadingRevIdsRef = useRef<Set<string>>(new Set());
   const pdfDocsRef = useRef<Map<string, PDFDocumentProxy>>(new Map());
   pdfDocsRef.current = pdfDocsByRevId;
+  const fallbackCursorBusRef = useRef<RemoteCursorBus | null>(null);
+  if (!fallbackCursorBusRef.current) {
+    fallbackCursorBusRef.current = new RemoteCursorBus();
+  }
+  const [activeCursorBus, setActiveCursorBus] = useState<RemoteCursorBus>(
+    () => fallbackCursorBusRef.current!
+  );
 
   const [connState, setConnState] = useState<ConnectionState>("CONNECTING");
   const [crdtState, setCrdtState] = useState<DocumentCrdtState>({
@@ -105,13 +119,14 @@ export function StudioClient({ documentId }: { documentId: string }) {
   const [shareLinkRole, setShareLinkRole] = useState<"EDITOR" | "COMMENTER" | "VIEWER">("COMMENTER");
   const [generatedShareUrl, setGeneratedShareUrl] = useState<string | null>(null);
 
+  const myDocRole = docMeta?.me.role ?? null;
   useEffect(() => {
-    if (!showShareModal || docMeta?.me.role !== "OWNER") return;
+    if (!showShareModal || myDocRole !== "OWNER") return;
     apiClient
       .listDirectoryUsers()
       .then((res) => setDirectoryUsers(res.users))
       .catch(() => setDirectoryUsers([]));
-  }, [showShareModal, docMeta?.me.role]);
+  }, [showShareModal, myDocRole]);
 
   const sessionRef = useRef<CollaborativeSessionClient | null>(null);
   const visiblePagesRef = useRef<Set<number>>(new Set([0]));
@@ -169,18 +184,22 @@ export function StudioClient({ documentId }: { documentId: string }) {
     };
   }, [documentId, router]);
 
+  const docIdKey = docMeta?.document.id ?? null;
+  const activeRevIdKey = docMeta?.document.activeRevisionId ?? null;
+  const docStatusKey = docMeta?.document.status ?? null;
+  const selfActorIdKey = docMeta?.me.actorId ?? null;
+
   // 1b. Poll revision processing status until pdf-worker finishes sanitizing & linearizing
   useEffect(() => {
-    if (!docMeta || docMeta.document.status !== "PROCESSING") return;
+    if (!docIdKey || !activeRevIdKey || docStatusKey !== "PROCESSING") return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const pollDocId = docIdKey;
+    const pollRevId = activeRevIdKey;
 
     async function pollStatus() {
       try {
-        const st = await apiClient.getRevisionStatus(
-          docMeta!.document.id,
-          docMeta!.document.activeRevisionId
-        );
+        const st = await apiClient.getRevisionStatus(pollDocId, pollRevId);
         if (cancelled) return;
         if (st.status === "READY") {
           setDocMeta((prev) =>
@@ -197,7 +216,7 @@ export function StudioClient({ documentId }: { documentId: string }) {
                 }
               : prev
           );
-          const listRes = await apiClient.listRevisions(docMeta!.document.id).catch(() => null);
+          const listRes = await apiClient.listRevisions(pollDocId).catch(() => null);
           if (listRes && !cancelled) setRevisions(listRes.revisions);
           return;
         }
@@ -223,7 +242,7 @@ export function StudioClient({ documentId }: { documentId: string }) {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [docMeta?.document.id, docMeta?.document.activeRevisionId, docMeta?.document.status]);
+  }, [docIdKey, activeRevIdKey, docStatusKey]);
 
   // 2. Lazy Multi-Revision PDF.js Loader (Web Worker + HTTP 206 Range Streaming + Scripting Disabled)
   const ensureRevisionPdfLoaded = useCallback(
@@ -280,12 +299,11 @@ export function StudioClient({ documentId }: { documentId: string }) {
     [revisions, viewingRevisionId]
   );
 
+  const activeViewingRevStatus = activeViewingRevision?.status ?? docStatusKey;
   useEffect(() => {
-    if (!docMeta || !viewingRevisionId) return;
-    const revStatus = activeViewingRevision?.status ?? docMeta.document.status;
-    if (revStatus !== "READY") return;
+    if (!docIdKey || !viewingRevisionId || activeViewingRevStatus !== "READY") return;
     void ensureRevisionPdfLoaded(viewingRevisionId);
-  }, [docMeta?.document.id, docMeta?.document.status, viewingRevisionId, activeViewingRevision?.status, ensureRevisionPdfLoaded]);
+  }, [docIdKey, viewingRevisionId, activeViewingRevStatus, ensureRevisionPdfLoaded]);
 
   // Destroy all cached PDF.js proxies cleanly on unmount
   useEffect(() => {
@@ -296,12 +314,7 @@ export function StudioClient({ documentId }: { documentId: string }) {
     };
   }, []);
 
-  const docMetaRef = useRef<DocumentDetailResponse | null>(null);
-  docMetaRef.current = docMeta;
-
   // 3. Connect Multiplexed Yjs + Awareness + Privacy Directory WebSocket Client
-  const docIdKey = docMeta?.document.id ?? null;
-  const selfActorIdKey = docMeta?.me.actorId ?? null;
   useEffect(() => {
     const meta = docMetaRef.current;
     if (!meta || !docIdKey || !selfActorIdKey) return;
@@ -361,11 +374,15 @@ export function StudioClient({ documentId }: { documentId: string }) {
     );
 
     sessionRef.current = client;
+    setActiveCursorBus(client.cursorBus);
     client.start();
 
     return () => {
       client.destroy();
       sessionRef.current = null;
+      if (fallbackCursorBusRef.current) {
+        setActiveCursorBus(fallbackCursorBusRef.current);
+      }
     };
   }, [docIdKey, selfActorIdKey, pushToast]);
 
@@ -1124,7 +1141,7 @@ export function StudioClient({ documentId }: { documentId: string }) {
                   suggestions={crdtState.suggestions}
                   conflictClusters={conflictClusters}
                   profiles={profiles}
-                  cursorBus={sessionRef.current!.cursorBus}
+                  cursorBus={activeCursorBus}
                   canEdit={canEdit}
                   onSelectPageRevision={handleSelectPageRevision}
                   onEnsureRevisionPdfLoaded={ensureRevisionPdfLoaded}
