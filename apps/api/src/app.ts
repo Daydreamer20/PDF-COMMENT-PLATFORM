@@ -106,7 +106,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
   const pdfQueue = options.pdfQueue ?? new NoopPdfIngestQueue();
   const wsPublicUrl = options.wsPublicUrl ?? process.env.WS_PUBLIC_URL ?? "ws://127.0.0.1:4001";
 
-  const app = Fastify({ logger: false, trustProxy: true, bodyLimit: 50 * 1024 * 1024 });
+  const app = Fastify({ logger: false, trustProxy: true, bodyLimit: 150 * 1024 * 1024 });
 
   await app.register(cors, {
     origin: options.corsOrigin ?? parseCorsOriginEnv(process.env.CORS_ORIGIN),
@@ -122,7 +122,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     ],
   });
   await app.register(cookie);
-  await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } });
+  await app.register(multipart, { limits: { fileSize: 150 * 1024 * 1024 } });
 
   // Production HTTP security headers on every response
   app.addHook("onSend", async (_req, reply, payload) => {
@@ -917,6 +917,12 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         return reply.code(409).send({
           error: "REVISION_PROCESSING",
           message: "PDF is currently being sanitized by the worker.",
+        });
+      }
+      if (rev.status === "FAILED") {
+        return reply.code(422).send({
+          error: "REVISION_FAILED",
+          message: "PDF sanitization failed. Please re-upload a valid unencrypted PDF.",
         });
       }
 

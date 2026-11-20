@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+import pymupdf as fitz  # PyMuPDF
 import pikepdf
 
 QUEUE_KEY = "foliosync:pdf:ingest"
@@ -131,7 +131,7 @@ def _bucket_request(method: str, storage_key: str, body: bytes | None = None) ->
         headers["Content-Type"] = "application/pdf"
 
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=120) as resp:
         return resp.read()
 
 
@@ -158,9 +158,10 @@ def sanitize_and_linearize_pdf(input_path: Path, output_path: Path) -> dict[str,
                 ["qpdf", "--linearize", str(cleaned_path), str(output_path)],
                 check=True,
                 capture_output=True,
-                timeout=30,
+                timeout=120,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            # pikepdf already saved a linearized, JS-stripped PDF
             output_path.write_bytes(cleaned_path.read_bytes())
 
         raw_bytes = output_path.read_bytes()

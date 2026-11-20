@@ -76,6 +76,13 @@ export function PdfPageCanvas({
     width: Math.round(baseWidth * zoom),
     height: Math.round(baseHeight * zoom),
   });
+
+  useEffect(() => {
+    setRenderedSize({
+      width: Math.round(baseWidth * zoom),
+      height: Math.round(baseHeight * zoom),
+    });
+  }, [baseWidth, baseHeight, zoom]);
   const [textSpans, setTextSpans] = useState<TextSpanItem[]>([]);
   const fullPageTextRef = useRef("");
 

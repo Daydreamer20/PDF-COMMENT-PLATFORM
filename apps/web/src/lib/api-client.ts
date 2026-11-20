@@ -129,6 +129,7 @@ export interface DocumentDetailResponse {
     activeRevisionId: string;
     anonymityPolicy: AnonymityPolicy;
     currentCommitSeq: number;
+    status: "PROCESSING" | "READY" | "FAILED";
     pageCount: number;
     pageDimensions: Array<{ width: number; height: number }>;
     byteSize: number;

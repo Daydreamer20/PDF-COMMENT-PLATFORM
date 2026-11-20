@@ -54,6 +54,8 @@ export function StudioClient({ documentId }: { documentId: string }) {
   const [docMeta, setDocMeta] = useState<DocumentDetailResponse | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [pageJumpInput, setPageJumpInput] = useState("1");
+  const [currentVisiblePage, setCurrentVisiblePage] = useState(1);
 
   const [connState, setConnState] = useState<ConnectionState>("CONNECTING");
   const [crdtState, setCrdtState] = useState<DocumentCrdtState>({
@@ -143,9 +145,63 @@ export function StudioClient({ documentId }: { documentId: string }) {
     };
   }, [documentId, router]);
 
-  // 2. Load PDF.js Document (Web Worker + Range Streaming + Scripting Disabled)
+  // 1b. Poll revision processing status until pdf-worker finishes sanitizing & linearizing
   useEffect(() => {
-    if (!docMeta) return;
+    if (!docMeta || docMeta.document.status !== "PROCESSING") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    async function pollStatus() {
+      try {
+        const st = await apiClient.getRevisionStatus(
+          docMeta!.document.id,
+          docMeta!.document.activeRevisionId
+        );
+        if (cancelled) return;
+        if (st.status === "READY") {
+          setDocMeta((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  document: {
+                    ...prev.document,
+                    status: "READY",
+                    pageCount: st.pageCount,
+                    pageDimensions: st.pageDimensions,
+                    byteSize: st.byteSize,
+                  },
+                }
+              : prev
+          );
+          return;
+        }
+        if (st.status === "FAILED") {
+          setDocMeta((prev) =>
+            prev ? { ...prev, document: { ...prev.document, status: "FAILED" } } : prev
+          );
+          setLoadError(
+            "PDF sanitization failed. Please ensure the file is not password-protected or corrupted and upload again."
+          );
+          return;
+        }
+      } catch {
+        // Retry transiently while worker finishes
+      }
+      if (!cancelled) {
+        timer = setTimeout(() => void pollStatus(), 1200);
+      }
+    }
+
+    timer = setTimeout(() => void pollStatus(), 800);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [docMeta?.document.id, docMeta?.document.activeRevisionId, docMeta?.document.status]);
+
+  // 2. Load PDF.js Document ONLY once revision status is READY (Web Worker + Range Streaming + Scripting Disabled)
+  useEffect(() => {
+    if (!docMeta || docMeta.document.status !== "READY") return;
     let cancelled = false;
     let loadedProxy: PDFDocumentProxy | null = null;
 
@@ -177,33 +233,46 @@ export function StudioClient({ documentId }: { documentId: string }) {
     }
 
     loadPdf().catch((err) => {
-      if (!cancelled) {
-        setLoadError(err instanceof Error ? err.message : "PDF renderer failed to load file");
+      if (cancelled) return;
+      const msg = err instanceof Error ? err.message : "PDF renderer failed to load file";
+      // Defensive fallback: if a race still returns 409 PROCESSING, switch back to polling cleanly
+      if (msg.includes("(409)")) {
+        setDocMeta((prev) =>
+          prev ? { ...prev, document: { ...prev.document, status: "PROCESSING" } } : prev
+        );
+        return;
       }
+      setLoadError(msg);
     });
 
     return () => {
       cancelled = true;
       void loadedProxy?.destroy();
     };
-  }, [docMeta]);
+  }, [docMeta?.document.id, docMeta?.document.activeRevisionId, docMeta?.document.status]);
+
+  const docMetaRef = useRef<DocumentDetailResponse | null>(null);
+  docMetaRef.current = docMeta;
 
   // 3. Connect Multiplexed Yjs + Awareness + Privacy Directory WebSocket Client
+  const docIdKey = docMeta?.document.id ?? null;
+  const selfActorIdKey = docMeta?.me.actorId ?? null;
   useEffect(() => {
-    if (!docMeta) return;
+    const meta = docMetaRef.current;
+    if (!meta || !docIdKey || !selfActorIdKey) return;
 
     const client = new CollaborativeSessionClient(
-      docMeta.document.id,
-      docMeta.me.actorId,
-      docMeta.directory,
-      docMeta.document.anonymityPolicy,
+      meta.document.id,
+      meta.me.actorId,
+      meta.directory,
+      meta.document.anonymityPolicy,
       {
         onConnectionChange: setConnState,
         onCrdtStateChange: setCrdtState,
         onDirectoryChange: (nextProfiles, nextPolicy) => {
           setProfiles(nextProfiles);
           setAnonymityPolicy(nextPolicy);
-          const selfProj = nextProfiles.get(docMeta.me.actorId);
+          const selfProj = nextProfiles.get(selfActorIdKey);
           if (selfProj) {
             setPrivacyMode(selfProj.isAnonymous ? "INITIALS_ONLY" : "FULL_NAME");
           }
@@ -234,7 +303,7 @@ export function StudioClient({ documentId }: { documentId: string }) {
       client.destroy();
       sessionRef.current = null;
     };
-  }, [docMeta, pushToast]);
+  }, [docIdKey, selfActorIdKey, pushToast]);
 
   const conflictClusters = useMemo(
     () => buildSuggestionConflictClusters(crdtState.suggestions),
@@ -247,7 +316,11 @@ export function StudioClient({ documentId }: { documentId: string }) {
 
     const pages = Array.from(visiblePagesRef.current);
     if (pages.length > 0) {
-      sessionRef.current?.updateViewportPages(Math.min(...pages), Math.max(...pages));
+      const minPage = Math.min(...pages);
+      const maxPage = Math.max(...pages);
+      setCurrentVisiblePage(minPage + 1);
+      setPageJumpInput(String(minPage + 1));
+      sessionRef.current?.updateViewportPages(minPage, maxPage);
     }
   }, []);
 
@@ -748,6 +821,36 @@ export function StudioClient({ documentId }: { documentId: string }) {
             >
               <ZoomOut className="h-4 w-4" />
             </button>
+
+            {pageCount > 1 && (
+              <>
+                <div className="my-1 h-px w-6 bg-slate-200" />
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = parseInt(pageJumpInput, 10);
+                    if (!Number.isNaN(parsed)) {
+                      const clamped = Math.max(1, Math.min(pageCount, parsed));
+                      handleJumpToPage(clamped - 1);
+                      setPageJumpInput(String(clamped));
+                    }
+                  }}
+                  className="flex flex-col items-center gap-0.5 py-0.5"
+                  title={`Jump to page (1–${pageCount})`}
+                >
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    aria-label="Jump to page"
+                    value={pageJumpInput}
+                    onChange={(e) => setPageJumpInput(e.target.value.replace(/[^0-9]/g, ""))}
+                    onBlur={() => setPageJumpInput(String(currentVisiblePage))}
+                    className="w-9 rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-center font-mono text-[10px] font-semibold text-slate-800 outline-none focus:border-blue-500 focus:bg-white"
+                  />
+                  <span className="font-mono text-[9px] text-slate-400">/ {pageCount}</span>
+                </form>
+              </>
+            )}
           </div>
         </div>
 
@@ -759,7 +862,21 @@ export function StudioClient({ documentId }: { documentId: string }) {
           }}
           className="flex-1 overflow-y-auto px-16 py-10"
         >
-          {!pdfDoc ? (
+          {docMeta.document.status === "PROCESSING" ? (
+            <div className="flex h-full flex-col items-center justify-center text-center">
+              <div className="max-w-md rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
+                <div className="mx-auto mb-4 h-10 w-10 animate-spin rounded-full border-3 border-slate-200 border-t-[#0f294a]" />
+                <h2 className="text-sm font-bold text-slate-900">
+                  Sanitizing &amp; Optimizing Learning Resource PDF…
+                </h2>
+                <p className="mt-2 text-xs leading-relaxed text-slate-500">
+                  Stripping active scripts, linearizing pages for fast streaming, and indexing page
+                  geometry. Large textbooks may take a few seconds — the studio will open
+                  automatically as soon as processing completes.
+                </p>
+              </div>
+            </div>
+          ) : !pdfDoc ? (
             <div className="flex h-full items-center justify-center text-sm text-slate-500">
               Streaming PDF pages via HTTP Range Requests…
             </div>
