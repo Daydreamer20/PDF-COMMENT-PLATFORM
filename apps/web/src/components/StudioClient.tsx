@@ -5,7 +5,6 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
-  Check,
   Download,
   Eye,
   EyeOff,
@@ -29,7 +28,6 @@ import {
 } from "@pdf-collab/crdt-schema";
 import {
   canAnnotate,
-  defaultDocumentRoleForSystemRole,
   getEvaluatorAreaMeta,
   HIGHLIGHT_COLORS,
   SYSTEM_ROLE_LABELS,
@@ -43,7 +41,6 @@ import {
 import {
   apiClient,
   buildAuthHeaders,
-  type DirectoryUserRecord,
   type DocumentDetailResponse,
 } from "@/lib/api-client";
 import {
@@ -52,6 +49,7 @@ import {
   type ConnectionState,
 } from "@/lib/collab-client";
 import { useStudioStore } from "@/lib/studio-store";
+import { AccessControlModal } from "./AccessControlModal";
 import { InspectorSidebar } from "./InspectorSidebar";
 import { PdfPageCanvas } from "./PdfPageCanvas";
 import { RevisionsModal } from "./RevisionsModal";
@@ -113,20 +111,6 @@ export function StudioClient({ documentId }: { documentId: string }) {
   // Export & Share dropdowns
   const [showExportMenu, setShowExportMenu] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
-  const [directoryUsers, setDirectoryUsers] = useState<DirectoryUserRecord[]>([]);
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState<"EDITOR" | "COMMENTER" | "VIEWER">("COMMENTER");
-  const [shareLinkRole, setShareLinkRole] = useState<"EDITOR" | "COMMENTER" | "VIEWER">("COMMENTER");
-  const [generatedShareUrl, setGeneratedShareUrl] = useState<string | null>(null);
-
-  const myDocRole = docMeta?.me.role ?? null;
-  useEffect(() => {
-    if (!showShareModal || myDocRole !== "OWNER") return;
-    apiClient
-      .listDirectoryUsers()
-      .then((res) => setDirectoryUsers(res.users))
-      .catch(() => setDirectoryUsers([]));
-  }, [showShareModal, myDocRole]);
 
   const sessionRef = useRef<CollaborativeSessionClient | null>(null);
   const visiblePagesRef = useRef<Set<number>>(new Set([0]));
@@ -1391,195 +1375,15 @@ export function StudioClient({ documentId }: { documentId: string }) {
         </div>
       )}
 
-      {/* ==================== SHARE & COLLABORATORS MODAL ==================== */}
+      {/* ==================== ACCESS CONTROL & ASSIGNED ROSTER MODAL ==================== */}
       {showShareModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-900">Share Collaborative Session</h2>
-              <button
-                onClick={() => setShowShareModal(false)}
-                className="text-slate-400 hover:text-slate-600"
-              >
-                ✕
-              </button>
-            </div>
-            <p className="mt-1 text-xs text-slate-500">
-              Document access is strictly ACL-enforced. Generate a revocable share link below or
-              assign a collaborator directly by email.
-            </p>
-
-            {docMeta.me.role === "OWNER" ? (
-              <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-                <div className="text-xs font-semibold text-slate-800">
-                  Create Revocable Share Link (7-day expiry)
-                </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    id="lrqas-share-link-role"
-                    name="shareLinkRole"
-                    aria-label="Share link role"
-                    value={shareLinkRole}
-                    onChange={(e) =>
-                      setShareLinkRole(e.target.value as "EDITOR" | "COMMENTER" | "VIEWER")
-                    }
-                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="VIEWER">VIEWER (Read-only)</option>
-                    <option value="COMMENTER">COMMENTER (Highlights & Suggestions)</option>
-                    <option value="EDITOR">EDITOR (Accept/Reject OCC)</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const created = await apiClient.createShareLink(
-                          docMeta.document.id,
-                          shareLinkRole,
-                          24 * 7
-                        );
-                        const fullUrl = `${window.location.origin}/share/${created.token}`;
-                        setGeneratedShareUrl(fullUrl);
-                        await navigator.clipboard.writeText(fullUrl).catch(() => {});
-                        pushToast({
-                          tone: "success",
-                          title: `Revocable ${created.role} share link created & copied`,
-                        });
-                      } catch (err) {
-                        pushToast({
-                          tone: "error",
-                          title: "Could not create share link",
-                          detail: err instanceof Error ? err.message : undefined,
-                        });
-                      }
-                    }}
-                    className="flex-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
-                  >
-                    Generate Link
-                  </button>
-                </div>
-                {generatedShareUrl && (
-                  <div className="flex items-center gap-2 pt-1">
-                    <input
-                      id="lrqas-generated-share-url"
-                      name="generatedShareUrl"
-                      aria-label="Generated share URL"
-                      readOnly
-                      value={generatedShareUrl}
-                      className="flex-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-emerald-900"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(generatedShareUrl);
-                        pushToast({ tone: "success", title: "Share link copied!" });
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                      Copy
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="mt-3 rounded-lg bg-slate-50 p-3 text-xs text-slate-600">
-                Only document owners can mint revocable share links or invite new collaborators.
-              </div>
-            )}
-
-            {docMeta.me.role === "OWNER" && (
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!inviteEmail.trim()) return;
-                  try {
-                    await apiClient.inviteParticipant(
-                      docMeta.document.id,
-                      inviteEmail.trim(),
-                      inviteRole
-                    );
-                    setInviteEmail("");
-                    pushToast({ tone: "success", title: "Reviewer assigned to learning resource" });
-                  } catch (err) {
-                    pushToast({
-                      tone: "error",
-                      title: "Assignment failed",
-                      detail: err instanceof Error ? err.message : undefined,
-                    });
-                  }
-                }}
-                className="mt-4 space-y-2.5 border-t border-slate-100 pt-4"
-              >
-                <div className="text-xs font-semibold text-slate-800">
-                  Assign LRQAS Personnel (Evaluator, Author, Editor)
-                </div>
-
-                {directoryUsers.length > 0 && (
-                  <select
-                    id="lrqas-directory-picker"
-                    name="directoryPicker"
-                    aria-label="Select LRQAS user from directory"
-                    value={directoryUsers.some((u) => u.email === inviteEmail) ? inviteEmail : ""}
-                    onChange={(e) => {
-                      const chosen = directoryUsers.find((u) => u.email === e.target.value);
-                      if (chosen) {
-                        setInviteEmail(chosen.email);
-                        const defRole = defaultDocumentRoleForSystemRole(chosen.systemRole);
-                        setInviteRole(defRole === "OWNER" ? "EDITOR" : defRole);
-                      }
-                    }}
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
-                  >
-                    <option value="">Select from provisioned LRQAS directory…</option>
-                    {directoryUsers.map((u) => {
-                      const areaMeta = getEvaluatorAreaMeta(u.evaluatorArea);
-                      return (
-                        <option key={u.id} value={u.email}>
-                          {u.fullName} — {SYSTEM_ROLE_LABELS[u.systemRole]}
-                          {areaMeta ? ` · ${areaMeta.shortLabel} (${areaMeta.name})` : ""} ({u.email})
-                        </option>
-                      );
-                    })}
-                  </select>
-                )}
-
-                <div className="flex gap-2">
-                  <input
-                    id="lrqas-invite-email"
-                    name="inviteEmail"
-                    aria-label="Collaborator email address"
-                    type="email"
-                    value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
-                    placeholder="name@institution.edu"
-                    className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs outline-none focus:border-blue-500"
-                  />
-                  <select
-                    id="lrqas-invite-role"
-                    name="inviteRole"
-                    aria-label="Collaborator document role"
-                    value={inviteRole}
-                    onChange={(e) =>
-                      setInviteRole(e.target.value as "EDITOR" | "COMMENTER" | "VIEWER")
-                    }
-                    className="rounded-lg border border-slate-200 px-2 py-1.5 text-xs"
-                  >
-                    <option value="EDITOR">EDITOR</option>
-                    <option value="COMMENTER">COMMENTER</option>
-                    <option value="VIEWER">VIEWER</option>
-                  </select>
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-[#0f294a] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#173c6b]"
-                  >
-                    Assign
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        </div>
+        <AccessControlModal
+          documentId={docMeta.document.id}
+          documentTitle={docMeta.document.title}
+          canManage={docMeta.me.role === "OWNER" || docMeta.me.systemRole === "SYSTEM_ADMIN"}
+          onClose={() => setShowShareModal(false)}
+          onToast={pushToast}
+        />
       )}
 
       {/* ==================== REVISIONS & PAGE VERSIONING MODAL ==================== */}

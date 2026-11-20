@@ -1160,4 +1160,67 @@ describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurren
 
     evalWs.close();
   });
+
+  it("exposes persistent assigned roster, bulk assignment, and 1-click access revocation", async () => {
+    // 1. Admin creates a fresh evaluator for roster/bulk/revocation verification
+    const bulkEvalPw = randomTestPassword();
+    const createRes = await app.inject({
+      method: "POST",
+      url: "/api/v1/admin/users",
+      headers: { "x-session-token": adminToken },
+      payload: {
+        email: "bulk.eval@lrqas.test",
+        fullName: "Bulk Test Evaluator",
+        password: bulkEvalPw,
+        systemRole: "EVALUATOR",
+        evaluatorArea: "AREA_2",
+        mustChangePassword: false,
+      },
+    });
+    expect(createRes.statusCode).toBe(201);
+    const bulkUserId = (createRes.json() as { user: { id: string } }).user.id;
+    const bulkToken = await loginWithPassword("bulk.eval@lrqas.test", bulkEvalPw);
+
+    // 2. Bulk assign to sampleDocId
+    const bulkRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/participants/bulk`,
+      headers: { "x-session-token": authorToken },
+      payload: { assignments: [{ email: "bulk.eval@lrqas.test" }] },
+    });
+    expect(bulkRes.statusCode).toBe(200);
+    expect((bulkRes.json() as { assignedCount: number }).assignedCount).toBe(1);
+
+    // 3. Persistent GET /participants roster includes the assigned user with Area 2 metadata
+    const rosterRes = await app.inject({
+      method: "GET",
+      url: `/api/v1/documents/${sampleDocId}/participants`,
+      headers: { "x-session-token": adminToken },
+    });
+    expect(rosterRes.statusCode).toBe(200);
+    const roster = (
+      rosterRes.json() as {
+        participants: Array<{ email: string; evaluatorArea: string | null; role: string }>;
+      }
+    ).participants;
+    const found = roster.find((p) => p.email === "bulk.eval@lrqas.test");
+    expect(found).toBeDefined();
+    expect(found?.evaluatorArea).toBe("AREA_2");
+    expect(found?.role).toBe("COMMENTER");
+
+    // 4. Revoke access -> user is immediately blocked (403) and disappears from persistent roster
+    const removeRes = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/documents/${sampleDocId}/participants/${bulkUserId}`,
+      headers: { "x-session-token": adminToken },
+    });
+    expect(removeRes.statusCode).toBe(200);
+
+    const blockedAfterRemove = await app.inject({
+      method: "GET",
+      url: `/api/v1/documents/${sampleDocId}`,
+      headers: { "x-session-token": bulkToken },
+    });
+    expect(blockedAfterRemove.statusCode).toBe(403);
+  });
 });

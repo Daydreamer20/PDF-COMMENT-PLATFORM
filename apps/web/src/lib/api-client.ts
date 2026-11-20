@@ -114,6 +114,28 @@ export interface DirectoryUserRecord {
   evaluatorArea: EvaluatorArea | null;
 }
 
+export interface DocumentAssignedStats {
+  total: number;
+  evaluators: number;
+  AREA_1: number;
+  AREA_2: number;
+  AREA_3: number;
+  AREA_4: number;
+}
+
+export interface DocumentParticipantRecord {
+  userId: string;
+  actorId: string;
+  email: string;
+  fullName: string;
+  systemRole: SystemRole;
+  evaluatorArea: EvaluatorArea | null;
+  role: Role;
+  privacyMode: PrivacyMode;
+  isOwner: boolean;
+  assignedAt: string;
+}
+
 export interface DocumentListItem {
   id: string;
   title: string;
@@ -125,6 +147,7 @@ export interface DocumentListItem {
   role: Role;
   privacyMode: PrivacyMode;
   actorId: string | null;
+  assignedStats?: DocumentAssignedStats;
 }
 
 export interface DocumentDetailResponse {
@@ -253,11 +276,39 @@ export const apiClient = {
       { method: "PATCH", body: JSON.stringify({ anonymityPolicy }) }
     ),
 
-  inviteParticipant: (docId: string, email: string, role?: Role) =>
-    requestJson<{ directory: ProjectedActorProfile[] }>(
-      `/api/v1/documents/${docId}/participants`,
-      { method: "POST", body: JSON.stringify({ email, role }) }
+  listParticipants: (docId: string) =>
+    requestJson<{ participants: DocumentParticipantRecord[] }>(
+      `/api/v1/documents/${docId}/participants`
     ),
+
+  inviteParticipant: (docId: string, email: string, role?: Role) =>
+    requestJson<{
+      directory: ProjectedActorProfile[];
+      participants: DocumentParticipantRecord[];
+    }>(`/api/v1/documents/${docId}/participants`, {
+      method: "POST",
+      body: JSON.stringify({ email, role }),
+    }),
+
+  bulkAssignParticipants: (docId: string, assignments: Array<{ email: string; role?: Role }>) =>
+    requestJson<{
+      assignedCount: number;
+      skippedEmails: string[];
+      directory: ProjectedActorProfile[];
+      participants: DocumentParticipantRecord[];
+    }>(`/api/v1/documents/${docId}/participants/bulk`, {
+      method: "POST",
+      body: JSON.stringify({ assignments }),
+    }),
+
+  removeParticipant: (docId: string, userId: string) =>
+    requestJson<{
+      ok: boolean;
+      directory: ProjectedActorProfile[];
+      participants: DocumentParticipantRecord[];
+    }>(`/api/v1/documents/${docId}/participants/${userId}`, {
+      method: "DELETE",
+    }),
 
   createShareLink: (docId: string, role: "VIEWER" | "COMMENTER" | "EDITOR", expiresInHours?: number) =>
     requestJson<{ id: string; token: string; role: Role; expiresAt: string | null }>(

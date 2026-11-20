@@ -22,8 +22,9 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { getEvaluatorAreaMeta, SYSTEM_ROLE_LABELS } from "@pdf-collab/shared-types";
+import { EVALUATOR_AREA_LIST, getEvaluatorAreaMeta, SYSTEM_ROLE_LABELS } from "@pdf-collab/shared-types";
 import { apiClient, type DocumentListItem, type UserSummary } from "@/lib/api-client";
+import { AccessControlModal } from "@/components/AccessControlModal";
 import { AdminUsersPanel, getRoleBadgeClass } from "@/components/AdminUsersPanel";
 
 export default function WorkspaceHomePage() {
@@ -52,6 +53,7 @@ export default function WorkspaceHomePage() {
   // Upload state
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [accessModalDoc, setAccessModalDoc] = useState<DocumentListItem | null>(null);
 
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
@@ -669,49 +671,100 @@ export default function WorkspaceHomePage() {
               </div>
             ) : (
               <div className="grid gap-4 md:grid-cols-2">
-                {docs.map((doc) => (
-                  <Link
-                    key={doc.id}
-                    href={`/documents/${doc.id}`}
-                    className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-[#0f294a]/50 hover:shadow-md"
-                  >
-                    <div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-[#0f294a] transition group-hover:bg-[#0f294a] group-hover:text-white">
-                          <FileText className="h-5 w-5" />
+                {docs.map((doc) => {
+                  const stats = doc.assignedStats;
+                  const canManageDocAccess = isAdmin || doc.role === "OWNER";
+                  return (
+                    <div
+                      key={doc.id}
+                      className="group flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-[#0f294a]/50 hover:shadow-md"
+                    >
+                      <Link href={`/documents/${doc.id}`} className="block">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-[#0f294a] transition group-hover:bg-[#0f294a] group-hover:text-white">
+                            <FileText className="h-5 w-5" />
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">
+                              {doc.role}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                                doc.privacyMode === "INITIALS_ONLY"
+                                  ? "bg-emerald-100 text-emerald-800"
+                                  : "bg-blue-50 text-blue-700"
+                              }`}
+                            >
+                              <Shield className="h-2.5 w-2.5" />
+                              {doc.privacyMode === "INITIALS_ONLY" ? "Initials Mode" : "Full Name"}
+                            </span>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[10px] font-bold text-slate-700">
-                            {doc.role}
-                          </span>
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
-                              doc.privacyMode === "INITIALS_ONLY"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : "bg-blue-50 text-blue-700"
-                            }`}
-                          >
-                            <Shield className="h-2.5 w-2.5" />
-                            {doc.privacyMode === "INITIALS_ONLY" ? "Initials Mode" : "Full Name"}
+                        <h2 className="mt-4 text-sm font-bold text-slate-900 group-hover:text-[#0f294a]">
+                          {doc.title}
+                        </h2>
+                        <p className="mt-1 font-mono text-[11px] text-slate-400">
+                          Revision seq #{doc.currentCommitSeq} · Policy: {doc.anonymityPolicy}
+                        </p>
+
+                        {stats && (
+                          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                              <Users className="h-3 w-3 text-slate-500" />
+                              {stats.total} assigned
+                            </span>
+                            {EVALUATOR_AREA_LIST.map((area) => {
+                              const n = stats[area.code];
+                              if (n === 0) return null;
+                              return (
+                                <span
+                                  key={area.code}
+                                  className="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold"
+                                  style={{
+                                    backgroundColor: area.badgeBg,
+                                    borderColor: area.badgeBorder,
+                                    color: area.badgeText,
+                                  }}
+                                  title={`${area.fullLabel}: ${n} assigned`}
+                                >
+                                  <span
+                                    className="h-1.5 w-1.5 rounded-full"
+                                    style={{ backgroundColor: area.accentHex }}
+                                  />
+                                  {area.compactCode}: {n}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </Link>
+
+                      <div className="mt-5 flex items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs">
+                        <Link
+                          href={`/documents/${doc.id}`}
+                          className="font-semibold text-[#0f294a] hover:underline"
+                        >
+                          Open QA Review Studio →
+                        </Link>
+                        <div className="flex items-center gap-2">
+                          {canManageDocAccess && (
+                            <button
+                              type="button"
+                              onClick={() => setAccessModalDoc(doc)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:border-[#0f294a] hover:bg-white hover:text-[#0f294a]"
+                            >
+                              <Users className="h-3 w-3" />
+                              Manage Access
+                            </button>
+                          )}
+                          <span className="text-[11px] font-normal text-slate-400">
+                            {new Date(doc.updatedAt).toLocaleDateString()}
                           </span>
                         </div>
                       </div>
-                      <h2 className="mt-4 text-sm font-bold text-slate-900 group-hover:text-[#0f294a]">
-                        {doc.title}
-                      </h2>
-                      <p className="mt-1 font-mono text-[11px] text-slate-400">
-                        Revision seq #{doc.currentCommitSeq} · Policy: {doc.anonymityPolicy}
-                      </p>
                     </div>
-
-                    <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3 text-xs font-semibold text-[#0f294a]">
-                      <span>Open QA Review Studio →</span>
-                      <span className="text-[11px] font-normal text-slate-400">
-                        {new Date(doc.updatedAt).toLocaleDateString()}
-                      </span>
-                    </div>
-                  </Link>
-                ))}
+                  );
+                })}
 
                 {canUpload && (
                   <label className="flex min-h-[180px] cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-white/70 p-6 text-center transition hover:border-[#0f294a]/50 hover:bg-white">
@@ -738,6 +791,19 @@ export default function WorkspaceHomePage() {
           </>
         )}
       </main>
+
+      {/* ==================== DOCUMENT ACCESS CONTROL MODAL ==================== */}
+      {accessModalDoc && (
+        <AccessControlModal
+          documentId={accessModalDoc.id}
+          documentTitle={accessModalDoc.title}
+          canManage={isAdmin || accessModalDoc.role === "OWNER"}
+          onClose={() => setAccessModalDoc(null)}
+          onChanged={() => {
+            void apiClient.listDocuments().then((res) => setDocs(res.documents));
+          }}
+        />
+      )}
 
       {/* ==================== VOLUNTARY CHANGE PASSWORD MODAL ==================== */}
       {showChangePasswordModal && (

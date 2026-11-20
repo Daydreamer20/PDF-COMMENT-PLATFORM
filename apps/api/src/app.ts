@@ -676,9 +676,116 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
 
   // ==================== LEARNING RESOURCE DOCUMENTS ROUTES ====================
 
+  const listDocumentParticipantsDetailed = async (docId: string) => {
+    const [docRow] = await db
+      .select({ ownerId: documents.ownerId })
+      .from(documents)
+      .where(eq(documents.id, docId))
+      .limit(1);
+
+    const rows = await db
+      .select({
+        userId: documentParticipants.userId,
+        actorId: documentParticipants.actorId,
+        role: documentParticipants.role,
+        privacyMode: documentParticipants.privacyMode,
+        assignedAt: documentParticipants.createdAt,
+        email: users.email,
+        fullName: users.fullName,
+        systemRole: users.systemRole,
+        evaluatorArea: users.evaluatorArea,
+      })
+      .from(documentParticipants)
+      .innerJoin(users, eq(documentParticipants.userId, users.id))
+      .where(eq(documentParticipants.documentId, docId))
+      .orderBy(asc(users.fullName));
+
+    const areaRank: Record<string, number> = {
+      AREA_1: 1,
+      AREA_2: 2,
+      AREA_3: 3,
+      AREA_4: 4,
+    };
+    const roleGroupRank = (sysRole: string, docRole: string): number => {
+      if (docRole === "OWNER" || sysRole === "SYSTEM_ADMIN") return 0;
+      if (sysRole === "EVALUATOR") return 1;
+      return 2;
+    };
+
+    return rows
+      .map((r) => ({
+        userId: r.userId,
+        actorId: r.actorId,
+        email: r.email,
+        fullName: r.fullName,
+        systemRole: r.systemRole as SystemRole,
+        evaluatorArea: (r.evaluatorArea as EvaluatorArea | null) ?? null,
+        role: r.role as Role,
+        privacyMode: r.privacyMode as "FULL_NAME" | "INITIALS_ONLY",
+        isOwner: docRow?.ownerId === r.userId,
+        assignedAt: new Date(r.assignedAt).toISOString(),
+      }))
+      .sort((a, b) => {
+        const gDiff = roleGroupRank(a.systemRole, a.role) - roleGroupRank(b.systemRole, b.role);
+        if (gDiff !== 0) return gDiff;
+        const aArea = a.evaluatorArea ? (areaRank[a.evaluatorArea] ?? 9) : 9;
+        const bArea = b.evaluatorArea ? (areaRank[b.evaluatorArea] ?? 9) : 9;
+        if (aArea !== bArea) return aArea - bArea;
+        return a.fullName.localeCompare(b.fullName);
+      });
+  };
+
   app.get("/api/v1/documents", async (req, reply) => {
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+    // Compute per-document assigned personnel counts & Evaluator Area breakdown
+    const allPartStats = await db
+      .select({
+        documentId: documentParticipants.documentId,
+        userId: documentParticipants.userId,
+        systemRole: users.systemRole,
+        evaluatorArea: users.evaluatorArea,
+      })
+      .from(documentParticipants)
+      .innerJoin(users, eq(documentParticipants.userId, users.id));
+
+    const statsByDoc = new Map<
+      string,
+      {
+        total: number;
+        evaluators: number;
+        AREA_1: number;
+        AREA_2: number;
+        AREA_3: number;
+        AREA_4: number;
+      }
+    >();
+    for (const row of allPartStats) {
+      const cur = statsByDoc.get(row.documentId) ?? {
+        total: 0,
+        evaluators: 0,
+        AREA_1: 0,
+        AREA_2: 0,
+        AREA_3: 0,
+        AREA_4: 0,
+      };
+      cur.total += 1;
+      if (row.systemRole === "EVALUATOR") {
+        cur.evaluators += 1;
+        if (
+          row.evaluatorArea === "AREA_1" ||
+          row.evaluatorArea === "AREA_2" ||
+          row.evaluatorArea === "AREA_3" ||
+          row.evaluatorArea === "AREA_4"
+        ) {
+          cur[row.evaluatorArea] += 1;
+        }
+      }
+      statsByDoc.set(row.documentId, cur);
+    }
+
+    const emptyStats = { total: 0, evaluators: 0, AREA_1: 0, AREA_2: 0, AREA_3: 0, AREA_4: 0 };
 
     // System Administrators can oversee all learning resources across LRQAS
     if (user.systemRole === "SYSTEM_ADMIN") {
@@ -709,6 +816,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
             role: (p?.role as Role) ?? "OWNER",
             privacyMode: p?.privacyMode ?? user.defaultPrivacyMode,
             actorId: p?.actorId ?? null,
+            assignedStats: statsByDoc.get(d.id) ?? emptyStats,
           };
         }),
       };
@@ -732,7 +840,12 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       .where(eq(documentParticipants.userId, user.id))
       .orderBy(desc(documents.updatedAt));
 
-    return { documents: rows };
+    return {
+      documents: rows.map((r) => ({
+        ...r,
+        assignedStats: statsByDoc.get(r.id) ?? emptyStats,
+      })),
+    };
   });
 
   app.post("/api/v1/documents", async (req, reply) => {
@@ -1705,6 +1818,17 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     }
   );
 
+  app.get<{ Params: { docId: string } }>("/api/v1/documents/:docId/participants", async (req, reply) => {
+    const user = await resolveSessionUser(db, req);
+    if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+    const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
+    if (!me) return;
+
+    const participants = await listDocumentParticipantsDetailed(req.params.docId);
+    return { participants };
+  });
+
   app.post<{ Params: { docId: string } }>("/api/v1/documents/:docId/participants", async (req, reply) => {
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
@@ -1767,8 +1891,164 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       });
     }
 
-    return { directory: directory.profiles };
+    const participants = await listDocumentParticipantsDetailed(req.params.docId);
+    return { directory: directory.profiles, participants };
   });
+
+  app.post<{ Params: { docId: string } }>(
+    "/api/v1/documents/:docId/participants/bulk",
+    async (req, reply) => {
+      const user = await resolveSessionUser(db, req);
+      if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+      const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
+      if (!me) return;
+
+      const schema = z.object({
+        assignments: z
+          .array(
+            z.object({
+              email: z.string().email(),
+              role: RoleSchema.optional(),
+            })
+          )
+          .min(1)
+          .max(100),
+      });
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return reply.code(400).send({ error: "INVALID_INPUT", details: parsed.error.flatten() });
+      }
+
+      let assignedCount = 0;
+      const skippedEmails: string[] = [];
+
+      for (const item of parsed.data.assignments) {
+        const email = item.email.toLowerCase().trim();
+        const [targetUser] = await db
+          .select()
+          .from(users)
+          .where(eq(users.email, email))
+          .limit(1);
+        if (!targetUser || !targetUser.isActive) {
+          skippedEmails.push(email);
+          continue;
+        }
+
+        const assignedRole =
+          item.role ?? defaultDocumentRoleForSystemRole(targetUser.systemRole as SystemRole);
+
+        const existing = await db
+          .select()
+          .from(documentParticipants)
+          .where(
+            and(
+              eq(documentParticipants.documentId, req.params.docId),
+              eq(documentParticipants.userId, targetUser.id)
+            )
+          )
+          .limit(1);
+
+        if (existing[0]) {
+          await db
+            .update(documentParticipants)
+            .set({ role: assignedRole })
+            .where(eq(documentParticipants.id, existing[0].id));
+        } else {
+          await ensureDocumentParticipant(db, {
+            documentId: req.params.docId,
+            userId: targetUser.id,
+            role: assignedRole,
+          });
+        }
+        assignedCount += 1;
+      }
+
+      await db.insert(auditLogs).values({
+        documentId: req.params.docId,
+        realUserId: user.id,
+        actorId: me.actorId,
+        action: "PARTICIPANTS_BULK_ASSIGNED",
+        metadata: { assignedCount, skippedEmails },
+      });
+
+      const directory = await getProjectedDirectoryForDocument(db, req.params.docId);
+      for (const profile of directory.profiles) {
+        await backplane.publish(docBackplaneChannel(req.params.docId), {
+          kind: "DIRECTORY_EVENT",
+          documentId: req.params.docId,
+          originNodeId: "api-control-plane",
+          event: { type: "DIRECTORY_PATCH", profile },
+        });
+      }
+
+      const participants = await listDocumentParticipantsDetailed(req.params.docId);
+      return { assignedCount, skippedEmails, directory: directory.profiles, participants };
+    }
+  );
+
+  app.delete<{ Params: { docId: string; userId: string } }>(
+    "/api/v1/documents/:docId/participants/:userId",
+    async (req, reply) => {
+      const user = await resolveSessionUser(db, req);
+      if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+      const me = await requireDocumentMember(req.params.docId, user.id, user.systemRole, "OWNER", reply);
+      if (!me) return;
+
+      const { docId, userId: targetUserId } = req.params;
+      const [docRow] = await db
+        .select({ ownerId: documents.ownerId })
+        .from(documents)
+        .where(eq(documents.id, docId))
+        .limit(1);
+
+      if (docRow?.ownerId === targetUserId) {
+        return reply.code(400).send({
+          error: "CANNOT_REMOVE_OWNER",
+          message: "You cannot remove the primary owner of this learning resource.",
+        });
+      }
+
+      const [existing] = await db
+        .select()
+        .from(documentParticipants)
+        .where(
+          and(
+            eq(documentParticipants.documentId, docId),
+            eq(documentParticipants.userId, targetUserId)
+          )
+        )
+        .limit(1);
+
+      if (!existing) {
+        return reply.code(404).send({ error: "PARTICIPANT_NOT_FOUND" });
+      }
+
+      await db
+        .delete(documentParticipants)
+        .where(eq(documentParticipants.id, existing.id));
+
+      await db.insert(auditLogs).values({
+        documentId: docId,
+        realUserId: user.id,
+        actorId: me.actorId,
+        action: "PARTICIPANT_REMOVED",
+        metadata: { removedUserId: targetUserId, removedActorId: existing.actorId },
+      });
+
+      await backplane.publish(docBackplaneChannel(docId), {
+        kind: "DIRECTORY_EVENT",
+        documentId: docId,
+        originNodeId: "api-control-plane",
+        event: { type: "PRESENCE_REMOVE", actorId: existing.actorId },
+      });
+
+      const directory = await getProjectedDirectoryForDocument(db, docId);
+      const participants = await listDocumentParticipantsDetailed(docId);
+      return { ok: true, directory: directory.profiles, participants };
+    }
+  );
 
   // ==================== OCC SUGGESTION ROUTES ====================
 
