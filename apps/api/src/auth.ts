@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { type AppDb, eq, sessions, users } from "@pdf-collab/db";
-import type { PrivacyMode, SystemRole } from "@pdf-collab/shared-types";
+import type { EvaluatorArea, PrivacyMode, SystemRole } from "@pdf-collab/shared-types";
 
 export const SESSION_COOKIE_NAME = "lrqas_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -12,6 +12,7 @@ export interface AuthenticatedUser {
   fullName: string;
   avatarUrl: string | null;
   systemRole: SystemRole;
+  evaluatorArea: EvaluatorArea | null;
   isActive: boolean;
   mustChangePassword: boolean;
   defaultPrivacyMode: PrivacyMode;
@@ -101,6 +102,7 @@ export async function resolveSessionUser(
       fullName: users.fullName,
       avatarUrl: users.avatarUrl,
       systemRole: users.systemRole,
+      evaluatorArea: users.evaluatorArea,
       isActive: users.isActive,
       mustChangePassword: users.mustChangePassword,
       defaultPrivacyMode: users.defaultPrivacyMode,
@@ -123,6 +125,7 @@ export async function resolveSessionUser(
     fullName: row.fullName,
     avatarUrl: row.avatarUrl,
     systemRole: (row.systemRole as SystemRole) ?? "EVALUATOR",
+    evaluatorArea: (row.evaluatorArea as EvaluatorArea | null) ?? null,
     isActive: row.isActive,
     mustChangePassword: row.mustChangePassword,
     defaultPrivacyMode: (row.defaultPrivacyMode as PrivacyMode) ?? "FULL_NAME",

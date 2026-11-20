@@ -162,6 +162,14 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL
 CREATE INDEX IF NOT EXISTS idx_users_system_role ON users(system_role);
 `,
   },
+  {
+    version: "0004_lrqas_evaluator_areas",
+    description: "Add evaluator_area (AREA_1..AREA_4) color-coded classification to users",
+    sql: `
+ALTER TABLE users ADD COLUMN IF NOT EXISTS evaluator_area TEXT;
+CREATE INDEX IF NOT EXISTS idx_users_evaluator_area ON users(evaluator_area);
+`,
+  },
 ];
 
 export interface MigrationExecutor {

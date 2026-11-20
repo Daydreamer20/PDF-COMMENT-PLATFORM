@@ -22,7 +22,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { SYSTEM_ROLE_LABELS } from "@pdf-collab/shared-types";
+import { getEvaluatorAreaMeta, SYSTEM_ROLE_LABELS } from "@pdf-collab/shared-types";
 import { apiClient, type DocumentListItem, type UserSummary } from "@/lib/api-client";
 import { AdminUsersPanel, getRoleBadgeClass } from "@/components/AdminUsersPanel";
 
@@ -529,13 +529,33 @@ export default function WorkspaceHomePage() {
 
           <div className="flex items-center gap-3">
             <div className="hidden text-right sm:block">
-              <div className="flex items-center justify-end gap-2">
+              <div className="flex items-center justify-end gap-1.5">
                 <span className="text-xs font-semibold text-slate-900">{user.fullName}</span>
                 <span
                   className={`rounded-md border px-2 py-0.5 text-[10px] font-bold ${getRoleBadgeClass(user.systemRole)}`}
                 >
                   {SYSTEM_ROLE_LABELS[user.systemRole]}
                 </span>
+                {(() => {
+                  const areaMeta = getEvaluatorAreaMeta(user.evaluatorArea);
+                  if (!areaMeta) return null;
+                  return (
+                    <span
+                      className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-bold"
+                      style={{
+                        backgroundColor: areaMeta.badgeBg,
+                        borderColor: areaMeta.badgeBorder,
+                        color: areaMeta.badgeText,
+                      }}
+                    >
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: areaMeta.accentHex }}
+                      />
+                      {areaMeta.shortLabel} · {areaMeta.name}
+                    </span>
+                  );
+                })()}
               </div>
               <div className="text-[11px] text-slate-500">{user.email}</div>
             </div>

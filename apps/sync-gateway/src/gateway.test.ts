@@ -41,10 +41,13 @@ describe("sync-gateway privacy projection & single-use WS tickets", () => {
       anonymityPolicy: "STRICT_BLIND_REVIEW",
       assignedColor: "#D97706",
       disambiguator: null,
+      evaluatorArea: "AREA_4",
     });
     expect(blindReview.displayName).toBe("BS");
     expect(blindReview.avatarUrl).toBeNull();
     expect(blindReview.isAnonymous).toBe(true);
+    expect(blindReview.evaluatorArea).toBe("AREA_4");
+    expect(blindReview.color).toBe("#9333EA");
   });
 
   it("enforces single-use atomic WebSocket ticket consumption", async () => {
@@ -65,6 +68,7 @@ describe("sync-gateway privacy projection & single-use WS tickets", () => {
           color: "#2563EB",
           disambiguator: null,
           role: "EDITOR",
+          evaluatorArea: "AREA_1",
           isAnonymous: true,
         },
       },

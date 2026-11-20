@@ -1,5 +1,6 @@
 import type {
   AnonymityPolicy,
+  EvaluatorArea,
   PrivacyMode,
   ProjectedActorProfile,
   Role,
@@ -86,6 +87,7 @@ export interface UserSummary {
   fullName: string;
   avatarUrl: string | null;
   systemRole: SystemRole;
+  evaluatorArea: EvaluatorArea | null;
   isActive: boolean;
   mustChangePassword: boolean;
   defaultPrivacyMode: PrivacyMode;
@@ -96,6 +98,7 @@ export interface ManagedUserRecord {
   email: string;
   fullName: string;
   systemRole: SystemRole;
+  evaluatorArea: EvaluatorArea | null;
   isActive: boolean;
   mustChangePassword: boolean;
   defaultPrivacyMode: PrivacyMode;
@@ -107,6 +110,7 @@ export interface DirectoryUserRecord {
   email: string;
   fullName: string;
   systemRole: SystemRole;
+  evaluatorArea: EvaluatorArea | null;
 }
 
 export interface DocumentListItem {
@@ -138,6 +142,7 @@ export interface DocumentDetailResponse {
     actorId: string;
     role: Role;
     systemRole: SystemRole;
+    evaluatorArea: EvaluatorArea | null;
     privacyMode: PrivacyMode;
     assignedColor: string;
     disambiguator: string | null;
@@ -177,6 +182,7 @@ export const apiClient = {
     fullName: string;
     password: string;
     systemRole: SystemRole;
+    evaluatorArea?: EvaluatorArea | null;
     defaultPrivacyMode?: PrivacyMode;
     mustChangePassword?: boolean;
   }) =>
@@ -190,6 +196,7 @@ export const apiClient = {
     input: {
       fullName?: string;
       systemRole?: SystemRole;
+      evaluatorArea?: EvaluatorArea | null;
       isActive?: boolean;
       defaultPrivacyMode?: PrivacyMode;
       temporaryPassword?: string;

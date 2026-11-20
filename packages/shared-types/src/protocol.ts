@@ -64,11 +64,11 @@ export const COLLABORATOR_PALETTE = [
 ] as const;
 
 export const HIGHLIGHT_COLORS = [
-  { id: "amber", label: "Warm Yellow", hex: "#FDE047" },
-  { id: "mint", label: "Mint Green", hex: "#86EFAC" },
-  { id: "sky", label: "Sky Blue", hex: "#93C5FD" },
-  { id: "rose", label: "Soft Rose", hex: "#FDA4AF" },
-  { id: "lavender", label: "Lavender", hex: "#D8B4FE" },
+  { id: "area1", label: "Area 1 — Curriculum Alignment (Blue)", hex: "#93C5FD" },
+  { id: "area2", label: "Area 2 — Content (Emerald)", hex: "#6EE7B7" },
+  { id: "area3", label: "Area 3 — Lesson Design (Amber)", hex: "#FDE047" },
+  { id: "area4", label: "Area 4 — Language (Purple)", hex: "#D8B4FE" },
+  { id: "rose", label: "Editorial Note (Rose)", hex: "#FDA4AF" },
 ] as const;
 
 /**

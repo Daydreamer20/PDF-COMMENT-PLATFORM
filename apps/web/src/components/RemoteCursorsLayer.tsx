@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { Shield } from "lucide-react";
-import type { ProjectedActorProfile } from "@pdf-collab/shared-types";
+import { getEvaluatorAreaMeta, type ProjectedActorProfile } from "@pdf-collab/shared-types";
 import type { RemoteCursorBus } from "@/lib/collab-client";
 
 interface RemoteCursorsLayerProps {
@@ -91,7 +91,8 @@ export function RemoteCursorsLayer({
     >
       {visibleActorIds.map((actorId) => {
         const profile = profiles.get(actorId);
-        const color = profile?.color ?? "#2563EB";
+        const areaMeta = getEvaluatorAreaMeta(profile?.evaluatorArea);
+        const color = areaMeta?.accentHex ?? profile?.color ?? "#2563EB";
         const label = profile?.displayName ?? "??";
         const isAnon = profile?.isAnonymous ?? true;
 
@@ -129,6 +130,11 @@ export function RemoteCursorsLayer({
             >
               {isAnon && <Shield className="h-2.5 w-2.5 opacity-90" />}
               <span>{label}</span>
+              {areaMeta && (
+                <span className="rounded bg-white/20 px-1 py-0.2 font-mono text-[9px] font-bold">
+                  {areaMeta.compactCode}
+                </span>
+              )}
             </div>
           </div>
         );

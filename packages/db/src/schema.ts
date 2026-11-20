@@ -26,6 +26,7 @@ export const users = pgTable("users", {
   fullName: text("full_name").notNull(),
   avatarUrl: text("avatar_url"),
   systemRole: text("system_role").notNull().default("EVALUATOR"),
+  evaluatorArea: text("evaluator_area"),
   isActive: boolean("is_active").notNull().default(true),
   mustChangePassword: boolean("must_change_password").notNull().default(false),
   defaultPrivacyMode: text("default_privacy_mode").notNull().default("FULL_NAME"),

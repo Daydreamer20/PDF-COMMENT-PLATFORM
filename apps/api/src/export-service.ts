@@ -14,6 +14,7 @@ import {
   documentYjsUpdates,
   eq,
 } from "@pdf-collab/db";
+import { getEvaluatorAreaMeta } from "@pdf-collab/shared-types";
 import type { IObjectStore } from "./storage.js";
 import { getProjectedDirectoryForDocument } from "./privacy-service.js";
 
@@ -108,7 +109,11 @@ export async function exportCollaborativePdf(
       if (!page) continue;
 
       const { width, height } = page.getSize();
-      const authorLabel = profileMap.get(ann.authorActorId)?.displayName ?? "Reviewer";
+      const authorProfile = profileMap.get(ann.authorActorId);
+      const authorArea = getEvaluatorAreaMeta(authorProfile?.evaluatorArea);
+      const authorLabel = authorArea
+        ? `${authorProfile?.displayName ?? "Reviewer"} [${authorArea.fullLabel}]`
+        : (authorProfile?.displayName ?? "Reviewer");
       const [r, g, b] = hexToRgbTuple(ann.color);
 
       const thread = threadsByAnnotation.get(ann.id);
@@ -116,7 +121,11 @@ export async function exportCollaborativePdf(
         ? thread.messages
             .filter((m) => m.deletedAt === null)
             .map((m) => {
-              const who = profileMap.get(m.authorActorId)?.displayName ?? "Reviewer";
+              const p = profileMap.get(m.authorActorId);
+              const area = getEvaluatorAreaMeta(p?.evaluatorArea);
+              const who = area
+                ? `${p?.displayName ?? "Reviewer"} [${area.shortLabel}: ${area.name}]`
+                : (p?.displayName ?? "Reviewer");
               return `${who}: ${m.body}`;
             })
             .join("\n")

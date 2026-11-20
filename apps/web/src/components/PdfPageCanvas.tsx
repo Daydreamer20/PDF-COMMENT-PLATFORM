@@ -11,6 +11,7 @@ import {
 } from "@pdf-collab/crdt-schema";
 import {
   domRectToNormalizedPdfQuad,
+  getEvaluatorAreaMeta,
   pointToNormalizedPdf,
   type HybridPdfAnchor,
   type NormalizedQuad,
@@ -419,37 +420,54 @@ export function PdfPageCanvas({
           if (ann.type === "AREA_NOTE") {
             const q = ann.anchor.quads[0];
             if (!q) return null;
+            const authorProfile = profiles.get(ann.authorActorId);
+            const areaMeta = getEvaluatorAreaMeta(authorProfile?.evaluatorArea);
+            const pinColor = areaMeta?.accentHex ?? authorProfile?.color ?? "#2563EB";
             return (
               <div
                 key={ann.id}
-                className={`absolute flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-blue-600 text-white shadow-md ring-2 ring-white ${
+                title={
+                  areaMeta
+                    ? `${authorProfile?.displayName ?? "Evaluator"} · ${areaMeta.fullLabel}`
+                    : (authorProfile?.displayName ?? "Comment Pin")
+                }
+                className={`absolute flex items-center gap-1 -translate-x-1/2 -translate-y-1/2 rounded-full px-1.5 py-1 text-white shadow-md ring-2 ring-white ${
                   isSelected ? "scale-110 ring-blue-300" : ""
                 } ${isPulsing ? "highlight-pulse" : ""}`}
                 style={{
                   left: `${(q.x + q.w / 2) * 100}%`,
                   top: `${(q.y + q.h / 2) * 100}%`,
+                  backgroundColor: pinColor,
                 }}
               >
-                <MessageSquare className="h-3.5 w-3.5" />
+                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                {areaMeta && (
+                  <span className="pr-0.5 font-mono text-[9px] font-bold leading-none">
+                    {areaMeta.compactCode}
+                  </span>
+                )}
               </div>
             );
           }
 
           const isSuggestion = ann.type === "SUGGESTION_ANCHOR";
           const sugStatus = linkedSug?.status;
+          const authorProfile = profiles.get(ann.authorActorId);
+          const authorAreaMeta = getEvaluatorAreaMeta(authorProfile?.evaluatorArea);
+          const effectiveHighlightBg = isSuggestion
+            ? sugStatus === "ACCEPTED"
+              ? "rgba(16, 185, 129, 0.25)"
+              : sugStatus === "CONFLICT_SUPERSEDED"
+                ? "rgba(148, 163, 184, 0.25)"
+                : sugStatus === "REJECTED"
+                  ? "rgba(239, 68, 68, 0.14)"
+                  : "rgba(251, 146, 60, 0.30)"
+            : (authorAreaMeta?.highlightHex ?? ann.color);
 
           return (
             <React.Fragment key={ann.id}>
               {ann.anchor.quads.map((q, idx) => {
-                const bg = isSuggestion
-                  ? sugStatus === "ACCEPTED"
-                    ? "rgba(16, 185, 129, 0.25)"
-                    : sugStatus === "CONFLICT_SUPERSEDED"
-                      ? "rgba(148, 163, 184, 0.25)"
-                      : sugStatus === "REJECTED"
-                        ? "rgba(239, 68, 68, 0.14)"
-                        : "rgba(251, 146, 60, 0.30)"
-                  : ann.color;
+                const bg = effectiveHighlightBg;
 
                 return (
                   <div
@@ -463,14 +481,16 @@ export function PdfPageCanvas({
                       width: `${q.w * 100}%`,
                       height: `${q.h * 100}%`,
                       backgroundColor: bg,
-                      opacity: isSuggestion ? 1 : 0.45,
+                      opacity: isSuggestion ? 1 : 0.48,
                       mixBlendMode: isSuggestion ? "normal" : "multiply",
                       borderBottom:
                         isSuggestion && sugStatus === "PENDING"
-                          ? "2px dashed #ea580c"
+                          ? `2px dashed ${authorAreaMeta?.accentHex ?? "#ea580c"}`
                           : isSuggestion && sugStatus === "ACCEPTED"
                             ? "2px solid #059669"
-                            : undefined,
+                            : authorAreaMeta
+                              ? `2px solid ${authorAreaMeta.accentHex}`
+                              : undefined,
                     }}
                   >
                     {isSuggestion && sugStatus !== "REJECTED" && (

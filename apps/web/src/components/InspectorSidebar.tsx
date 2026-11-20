@@ -25,7 +25,10 @@ import {
   canAcceptSuggestions,
   canAnnotate,
   canManageDocument,
+  EVALUATOR_AREA_LIST,
+  getEvaluatorAreaMeta,
   type AnonymityPolicy,
+  type EvaluatorArea,
   type ProjectedActorProfile,
   type Role,
 } from "@pdf-collab/shared-types";
@@ -60,13 +63,14 @@ function ActorBadge({
   selfActorId: string;
 }) {
   const profile = profiles.get(actorId);
-  const color = profile?.color ?? "#64748b";
+  const areaMeta = getEvaluatorAreaMeta(profile?.evaluatorArea);
+  const color = areaMeta?.accentHex ?? profile?.color ?? "#64748b";
   const label = profile?.displayName ?? "Unknown";
   const isAnon = profile?.isAnonymous ?? true;
   const isMe = actorId === selfActorId;
 
   return (
-    <div className="inline-flex items-center gap-1.5">
+    <div className="inline-flex flex-wrap items-center gap-1.5">
       <span
         className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold text-white shadow-xs"
         style={{ backgroundColor: color }}
@@ -77,6 +81,23 @@ function ActorBadge({
         {label}
         {isMe ? <span className="ml-1 font-normal text-slate-400">(You)</span> : null}
       </span>
+      {areaMeta && (
+        <span
+          className="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-bold leading-none"
+          style={{
+            backgroundColor: areaMeta.badgeBg,
+            borderColor: areaMeta.badgeBorder,
+            color: areaMeta.badgeText,
+          }}
+          title={areaMeta.fullLabel}
+        >
+          <span
+            className="h-1.5 w-1.5 rounded-full"
+            style={{ backgroundColor: areaMeta.accentHex }}
+          />
+          {areaMeta.shortLabel} · {areaMeta.name}
+        </span>
+      )}
       {isAnon && (
         <span
           className="inline-flex items-center gap-0.5 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600"
@@ -114,6 +135,7 @@ export function InspectorSidebar({
 
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [busySugId, setBusySugId] = useState<string | null>(null);
+  const [areaFilter, setAreaFilter] = useState<"ALL" | EvaluatorArea>("ALL");
 
   const annMap = useMemo(() => new Map(annotations.map((a) => [a.id, a])), [annotations]);
   const activeThreads = useMemo(
@@ -125,14 +147,47 @@ export function InspectorSidebar({
     [threads, annMap]
   );
 
+  const threadMatchesArea = (t: ThreadSnapshot, target: "ALL" | EvaluatorArea): boolean => {
+    if (target === "ALL") return true;
+    const ann = annMap.get(t.annotationId);
+    const rootArea = ann ? profiles.get(ann.authorActorId)?.evaluatorArea : null;
+    if (rootArea === target) return true;
+    return t.messages.some(
+      (m) => m.deletedAt === null && profiles.get(m.authorActorId)?.evaluatorArea === target
+    );
+  };
+
+  const filteredThreads = useMemo(
+    () => activeThreads.filter((t) => threadMatchesArea(t, areaFilter)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeThreads, areaFilter, profiles, annMap]
+  );
+
+  const filteredClusters = useMemo(() => {
+    if (areaFilter === "ALL") return conflictClusters;
+    return conflictClusters
+      .map((cluster) => ({
+        ...cluster,
+        suggestions: cluster.suggestions.filter(
+          (s) => profiles.get(s.authorActorId)?.evaluatorArea === areaFilter
+        ),
+      }))
+      .filter((c) => c.suggestions.length > 0);
+  }, [conflictClusters, areaFilter, profiles]);
+
   const conflictingCount = useMemo(
     () => conflictClusters.filter((c) => c.isConflicting).length,
     [conflictClusters]
   );
 
   const resolvedSuggestions = useMemo(
-    () => suggestions.filter((s) => s.status !== "PENDING"),
-    [suggestions]
+    () =>
+      suggestions.filter(
+        (s) =>
+          s.status !== "PENDING" &&
+          (areaFilter === "ALL" || profiles.get(s.authorActorId)?.evaluatorArea === areaFilter)
+      ),
+    [suggestions, areaFilter, profiles]
   );
 
   const canEdit = canAnnotate(role);
@@ -203,15 +258,73 @@ export function InspectorSidebar({
         </button>
       </div>
 
+      {/* Evaluator Area Color Legend & Filter Strip (for Threads & Edits) */}
+      {(sidebarTab === "THREADS" || sidebarTab === "SUGGESTIONS") && (
+        <div className="border-b border-slate-200 bg-slate-50/80 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setAreaFilter("ALL")}
+              className={`rounded-full px-2 py-0.5 text-[10px] font-bold transition ${
+                areaFilter === "ALL"
+                  ? "bg-slate-900 text-white"
+                  : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              All Areas
+            </button>
+            {EVALUATOR_AREA_LIST.map((area) => {
+              const active = areaFilter === area.code;
+              const count =
+                sidebarTab === "THREADS"
+                  ? activeThreads.filter((t) => threadMatchesArea(t, area.code)).length
+                  : suggestions.filter(
+                      (s) => profiles.get(s.authorActorId)?.evaluatorArea === area.code
+                    ).length;
+              return (
+                <button
+                  type="button"
+                  key={area.code}
+                  title={area.fullLabel}
+                  onClick={() => setAreaFilter(active ? "ALL" : area.code)}
+                  style={{
+                    backgroundColor: active ? area.accentHex : area.badgeBg,
+                    borderColor: active ? area.accentHex : area.badgeBorder,
+                    color: active ? "#ffffff" : area.badgeText,
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold transition"
+                >
+                  <span
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: active ? "#ffffff" : area.accentHex }}
+                  />
+                  <span>{area.compactCode}</span>
+                  {count > 0 && <span className="opacity-85">({count})</span>}
+                </button>
+              );
+            })}
+          </div>
+          {areaFilter !== "ALL" && (
+            <div className="mt-1 text-[10px] font-medium text-slate-500">
+              Showing: <strong>{getEvaluatorAreaMeta(areaFilter)?.fullLabel}</strong>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Scrollable Inspector Body */}
       <div className="flex-1 space-y-3 overflow-y-auto p-3">
         {/* ==================== SUGGESTIONS & CONFLICT CLUSTERS TAB ==================== */}
         {sidebarTab === "SUGGESTIONS" && (
           <>
-            {conflictClusters.length === 0 && resolvedSuggestions.length === 0 && (
+            {filteredClusters.length === 0 && resolvedSuggestions.length === 0 && (
               <div className="rounded-lg border border-dashed border-slate-200 p-6 text-center">
                 <Sparkles className="mx-auto mb-2 h-6 w-6 text-slate-300" />
-                <p className="text-xs font-medium text-slate-600">No content suggestions yet</p>
+                <p className="text-xs font-medium text-slate-600">
+                  {areaFilter === "ALL"
+                    ? "No content suggestions yet"
+                    : `No suggestions from ${getEvaluatorAreaMeta(areaFilter)?.fullLabel}`}
+                </p>
                 <p className="mt-1 text-[11px] text-slate-400">
                   Select any text on the PDF and click <strong>Suggest Edit</strong> to propose a
                   redline change.
@@ -219,7 +332,7 @@ export function InspectorSidebar({
               </div>
             )}
 
-            {conflictClusters.map((cluster) => (
+            {filteredClusters.map((cluster) => (
               <div
                 key={cluster.clusterId}
                 className={`rounded-xl border p-3 transition-all ${
@@ -378,22 +491,28 @@ export function InspectorSidebar({
         {/* ==================== COMMENT THREADS TAB ==================== */}
         {sidebarTab === "THREADS" && (
           <>
-            {activeThreads.length === 0 && (
+            {filteredThreads.length === 0 && (
               <div className="rounded-lg border border-dashed border-slate-200 p-6 text-center">
                 <MessageSquare className="mx-auto mb-2 h-6 w-6 text-slate-300" />
-                <p className="text-xs font-medium text-slate-600">No comment threads yet</p>
+                <p className="text-xs font-medium text-slate-600">
+                  {areaFilter === "ALL"
+                    ? "No comment threads yet"
+                    : `No comment threads from ${getEvaluatorAreaMeta(areaFilter)?.fullLabel}`}
+                </p>
                 <p className="mt-1 text-[11px] text-slate-400">
                   Highlight text or switch to the Comment Pin tool to start a real-time thread.
                 </p>
               </div>
             )}
 
-            {activeThreads.map((thread) => {
+            {filteredThreads.map((thread) => {
               const ann = annMap.get(thread.annotationId);
               if (!ann) return null;
               const isSelected = selectedAnnotationId === ann.id;
               const isResolved = thread.effectiveStatus === "RESOLVED";
               const draft = replyDrafts[thread.id] ?? "";
+              const rootProfile = profiles.get(ann.authorActorId);
+              const rootArea = getEvaluatorAreaMeta(rootProfile?.evaluatorArea);
 
               return (
                 <div
@@ -404,12 +523,17 @@ export function InspectorSidebar({
                       ? "border-blue-500 bg-blue-50/20 ring-2 ring-blue-100"
                       : "border-slate-200 bg-white hover:border-slate-300"
                   }`}
+                  style={
+                    rootArea
+                      ? { borderLeftWidth: "4px", borderLeftColor: rootArea.accentHex }
+                      : undefined
+                  }
                 >
                   {/* Quoted excerpt */}
                   <div className="mb-2 flex items-start justify-between gap-2">
                     <div
                       className="line-clamp-2 flex-1 border-l-3 pl-2 text-[11px] italic text-slate-600"
-                      style={{ borderColor: ann.color }}
+                      style={{ borderColor: rootArea?.accentHex ?? ann.color }}
                     >
                       &ldquo;{ann.anchor.textQuote.exact}&rdquo;
                     </div>
@@ -566,6 +690,38 @@ export function InspectorSidebar({
                 </div>
               </div>
             )}
+
+            <div className="rounded-xl border border-slate-200 bg-white p-3">
+              <div className="mb-2 text-xs font-semibold text-slate-800">
+                Evaluator Area Color Legend
+              </div>
+              <div className="space-y-1.5">
+                {EVALUATOR_AREA_LIST.map((area) => (
+                  <div
+                    key={area.code}
+                    className="flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold"
+                    style={{
+                      backgroundColor: area.badgeBg,
+                      borderColor: area.badgeBorder,
+                      color: area.badgeText,
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <span
+                        className="h-3 w-3 rounded-full ring-2 ring-white"
+                        style={{ backgroundColor: area.accentHex }}
+                      />
+                      {area.shortLabel} — {area.name}
+                    </span>
+                    <span
+                      className="h-3 w-6 rounded border border-black/10"
+                      style={{ backgroundColor: area.highlightHex }}
+                      title="PDF Highlight Tint"
+                    />
+                  </div>
+                ))}
+              </div>
+            </div>
 
             <div className="rounded-xl border border-slate-200 bg-white p-3">
               <div className="mb-2 text-xs font-semibold text-slate-800">

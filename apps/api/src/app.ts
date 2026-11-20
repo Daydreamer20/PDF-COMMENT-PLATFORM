@@ -28,10 +28,13 @@ import {
   canAnnotate,
   canManageDocument,
   defaultDocumentRoleForSystemRole,
+  EvaluatorAreaSchema,
+  getEvaluatorAreaMeta,
   PrivacyModeSchema,
   RoleSchema,
   SystemRoleSchema,
   type AnonymityPolicy,
+  type EvaluatorArea,
   type Role,
   type SystemRole,
 } from "@pdf-collab/shared-types";
@@ -284,6 +287,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         fullName: user.fullName,
         avatarUrl: user.avatarUrl,
         systemRole: user.systemRole,
+        evaluatorArea: (user.evaluatorArea as EvaluatorArea | null) ?? null,
         isActive: user.isActive,
         mustChangePassword: user.mustChangePassword,
         defaultPrivacyMode: user.defaultPrivacyMode,
@@ -435,6 +439,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         email: users.email,
         fullName: users.fullName,
         systemRole: users.systemRole,
+        evaluatorArea: users.evaluatorArea,
         isActive: users.isActive,
         mustChangePassword: users.mustChangePassword,
         defaultPrivacyMode: users.defaultPrivacyMode,
@@ -455,6 +460,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       fullName: z.string().min(2).max(120),
       password: z.string().min(12).max(128),
       systemRole: SystemRoleSchema,
+      evaluatorArea: EvaluatorAreaSchema.nullable().optional(),
       defaultPrivacyMode: PrivacyModeSchema.optional(),
       mustChangePassword: z.boolean().optional(),
     });
@@ -480,6 +486,8 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       parsed.data.defaultPrivacyMode ??
       (parsed.data.systemRole === "EVALUATOR" ? "INITIALS_ONLY" : "FULL_NAME");
     const mustChangePassword = parsed.data.mustChangePassword ?? true;
+    const evaluatorArea =
+      parsed.data.systemRole === "EVALUATOR" ? (parsed.data.evaluatorArea ?? null) : null;
 
     await db.insert(users).values({
       id,
@@ -488,6 +496,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       fullName: parsed.data.fullName.trim(),
       avatarUrl: null,
       systemRole: parsed.data.systemRole,
+      evaluatorArea,
       isActive: true,
       mustChangePassword,
       defaultPrivacyMode,
@@ -499,6 +508,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         email,
         fullName: parsed.data.fullName.trim(),
         systemRole: parsed.data.systemRole,
+        evaluatorArea,
         isActive: true,
         mustChangePassword,
         defaultPrivacyMode,
@@ -513,6 +523,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const schema = z.object({
       fullName: z.string().min(2).max(120).optional(),
       systemRole: SystemRoleSchema.optional(),
+      evaluatorArea: EvaluatorAreaSchema.nullable().optional(),
       isActive: z.boolean().optional(),
       defaultPrivacyMode: PrivacyModeSchema.optional(),
       temporaryPassword: z.string().min(12).max(128).optional(),
@@ -539,9 +550,15 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       });
     }
 
+    const nextRole = parsed.data.systemRole ?? (target.systemRole as SystemRole);
     const updates: Partial<typeof users.$inferInsert> = {};
     if (parsed.data.fullName !== undefined) updates.fullName = parsed.data.fullName.trim();
     if (parsed.data.systemRole !== undefined) updates.systemRole = parsed.data.systemRole;
+    if (parsed.data.evaluatorArea !== undefined) {
+      updates.evaluatorArea = nextRole === "EVALUATOR" ? parsed.data.evaluatorArea : null;
+    } else if (parsed.data.systemRole !== undefined && parsed.data.systemRole !== "EVALUATOR") {
+      updates.evaluatorArea = null;
+    }
     if (parsed.data.isActive !== undefined) updates.isActive = parsed.data.isActive;
     if (parsed.data.defaultPrivacyMode !== undefined) {
       updates.defaultPrivacyMode = parsed.data.defaultPrivacyMode;
@@ -555,6 +572,35 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       await db.update(users).set(updates).where(eq(users.id, userId));
     }
 
+    // Sync assignedColor & live WebSocket directory across active documents when evaluatorArea changes
+    if (updates.evaluatorArea !== undefined) {
+      const areaMeta = getEvaluatorAreaMeta(updates.evaluatorArea);
+      const participations = await db
+        .select()
+        .from(documentParticipants)
+        .where(eq(documentParticipants.userId, userId));
+
+      if (areaMeta) {
+        await db
+          .update(documentParticipants)
+          .set({ assignedColor: areaMeta.accentHex })
+          .where(eq(documentParticipants.userId, userId));
+      }
+
+      for (const p of participations) {
+        const dir = await getProjectedDirectoryForDocument(db, p.documentId);
+        const selfProfile = dir.profiles.find((prof) => prof.actorId === p.actorId);
+        if (selfProfile) {
+          await backplane.publish(docBackplaneChannel(p.documentId), {
+            kind: "DIRECTORY_EVENT",
+            documentId: p.documentId,
+            originNodeId: "api-control-plane",
+            event: { type: "DIRECTORY_PATCH", profile: selfProfile },
+          });
+        }
+      }
+    }
+
     // Revoke all active sessions if user was suspended or had password reset by admin
     if (parsed.data.isActive === false || parsed.data.temporaryPassword !== undefined) {
       await db.delete(sessions).where(eq(sessions.userId, userId));
@@ -566,6 +612,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         email: users.email,
         fullName: users.fullName,
         systemRole: users.systemRole,
+        evaluatorArea: users.evaluatorArea,
         isActive: users.isActive,
         mustChangePassword: users.mustChangePassword,
         defaultPrivacyMode: users.defaultPrivacyMode,
@@ -614,6 +661,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         email: users.email,
         fullName: users.fullName,
         systemRole: users.systemRole,
+        evaluatorArea: users.evaluatorArea,
       })
       .from(users)
       .where(eq(users.isActive, true))
@@ -853,6 +901,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         actorId: participant.actorId,
         role: participant.role,
         systemRole: user.systemRole,
+        evaluatorArea: user.evaluatorArea,
         privacyMode: participant.privacyMode,
         assignedColor: participant.assignedColor,
         disambiguator: participant.disambiguator,
@@ -1133,6 +1182,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       anonymityPolicy: docRow.anonymityPolicy as AnonymityPolicy,
       assignedColor: participant.assignedColor,
       disambiguator: participant.disambiguator,
+      evaluatorArea: user.evaluatorArea,
     });
 
     const ticket = crypto.randomBytes(24).toString("base64url");

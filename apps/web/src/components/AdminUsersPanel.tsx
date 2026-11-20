@@ -17,7 +17,10 @@ import {
   X,
 } from "lucide-react";
 import {
+  EVALUATOR_AREA_LIST,
+  getEvaluatorAreaMeta,
   SYSTEM_ROLE_LABELS,
+  type EvaluatorArea,
   type PrivacyMode,
   type SystemRole,
 } from "@pdf-collab/shared-types";
@@ -104,6 +107,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [systemRole, setSystemRole] = useState<SystemRole>("EVALUATOR");
+  const [evaluatorArea, setEvaluatorArea] = useState<EvaluatorArea | "">("AREA_1");
   const [defaultPrivacyMode, setDefaultPrivacyMode] = useState<PrivacyMode>("INITIALS_ONLY");
   const [password, setPassword] = useState("");
   const [mustChangePassword, setMustChangePassword] = useState(true);
@@ -115,6 +119,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
     fullName: string;
     email: string;
     role: SystemRole;
+    evaluatorArea: EvaluatorArea | null;
     password: string;
     action: "CREATED" | "RESET";
   } | null>(null);
@@ -149,6 +154,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
     setFullName("");
     setEmail("");
     setSystemRole("EVALUATOR");
+    setEvaluatorArea("AREA_1");
     setDefaultPrivacyMode("INITIALS_ONLY");
     setPassword(generateStrongPassword());
     setMustChangePassword(true);
@@ -159,6 +165,11 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
   const handleSelectCreateRole = (nextRole: SystemRole) => {
     setSystemRole(nextRole);
     setDefaultPrivacyMode(nextRole === "EVALUATOR" ? "INITIALS_ONLY" : "FULL_NAME");
+    if (nextRole !== "EVALUATOR") {
+      setEvaluatorArea("");
+    } else if (!evaluatorArea) {
+      setEvaluatorArea("AREA_1");
+    }
   };
 
   const handleCreateUser = async (e: React.FormEvent) => {
@@ -171,6 +182,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
         email: email.trim(),
         password,
         systemRole,
+        evaluatorArea: systemRole === "EVALUATOR" ? (evaluatorArea || null) : null,
         defaultPrivacyMode,
         mustChangePassword,
       });
@@ -179,6 +191,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
         fullName: created.user.fullName,
         email: created.user.email,
         role: created.user.systemRole,
+        evaluatorArea: created.user.evaluatorArea,
         password,
         action: "CREATED",
       });
@@ -201,6 +214,21 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
       setUsers((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update role tag");
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleAreaChange = async (target: ManagedUserRecord, nextArea: EvaluatorArea | "") => {
+    setBusyUserId(target.id);
+    setError(null);
+    try {
+      const { user: updated } = await apiClient.adminUpdateUser(target.id, {
+        evaluatorArea: nextArea || null,
+      });
+      setUsers((prev) => prev.map((u) => (u.id === target.id ? updated : u)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update evaluator area");
     } finally {
       setBusyUserId(null);
     }
@@ -270,6 +298,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
         fullName: updated.fullName,
         email: updated.email,
         role: updated.systemRole,
+        evaluatorArea: updated.evaluatorArea,
         password: resetPassword,
         action: "RESET",
       });
@@ -289,6 +318,10 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
       EVALUATOR: users.filter((u) => u.systemRole === "EVALUATOR").length,
       AUTHOR: users.filter((u) => u.systemRole === "AUTHOR").length,
       EDITOR: users.filter((u) => u.systemRole === "EDITOR").length,
+      AREA_1: users.filter((u) => u.evaluatorArea === "AREA_1").length,
+      AREA_2: users.filter((u) => u.evaluatorArea === "AREA_2").length,
+      AREA_3: users.filter((u) => u.evaluatorArea === "AREA_3").length,
+      AREA_4: users.filter((u) => u.evaluatorArea === "AREA_4").length,
     };
   }, [users]);
 
@@ -297,21 +330,24 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
     return users.filter((u) => {
       if (roleFilter !== "ALL" && u.systemRole !== roleFilter) return false;
       if (!q) return true;
+      const areaMeta = getEvaluatorAreaMeta(u.evaluatorArea);
       return (
         u.fullName.toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
-        SYSTEM_ROLE_LABELS[u.systemRole].toLowerCase().includes(q)
+        SYSTEM_ROLE_LABELS[u.systemRole].toLowerCase().includes(q) ||
+        (areaMeta ? areaMeta.fullLabel.toLowerCase().includes(q) : false)
       );
     });
   }, [users, search, roleFilter]);
 
   const copyIssuedCredentials = async () => {
     if (!issuedCreds) return;
+    const areaMeta = getEvaluatorAreaMeta(issuedCreds.evaluatorArea);
     const text = [
       "LRQAS — Learning Resource Quality Assurance System",
       `URL: ${window.location.origin}`,
       `Name: ${issuedCreds.fullName}`,
-      `Role Tag: ${SYSTEM_ROLE_LABELS[issuedCreds.role]}`,
+      `Role Tag: ${SYSTEM_ROLE_LABELS[issuedCreds.role]}${areaMeta ? ` (${areaMeta.fullLabel})` : ""}`,
       `Email: ${issuedCreds.email}`,
       `Temporary Password: ${issuedCreds.password}`,
       "(You will be prompted to set a new personal password on first sign-in.)",
@@ -365,6 +401,39 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
         <div className="rounded-xl border border-indigo-200/80 bg-white px-4 py-3 shadow-2xs">
           <div className="text-[11px] font-medium text-indigo-700">System Admins</div>
           <div className="mt-1 text-2xl font-bold text-indigo-900">{counts.SYSTEM_ADMIN}</div>
+        </div>
+      </div>
+
+      {/* Evaluator Area Color Legend Strip */}
+      <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
+        <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+          Evaluator Area Color Codes
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+          {EVALUATOR_AREA_LIST.map((area) => (
+            <div
+              key={area.code}
+              className="flex items-center justify-between rounded-lg border px-3 py-2 text-xs"
+              style={{
+                backgroundColor: area.badgeBg,
+                borderColor: area.badgeBorder,
+                color: area.badgeText,
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className="h-3 w-3 shrink-0 rounded-full ring-2 ring-white"
+                  style={{ backgroundColor: area.accentHex }}
+                />
+                <span className="font-semibold">
+                  {area.shortLabel} — {area.name}
+                </span>
+              </div>
+              <span className="rounded-full bg-white/80 px-2 py-0.5 font-mono text-[10px] font-bold">
+                {counts[area.code]}
+              </span>
+            </div>
+          ))}
         </div>
       </div>
 
@@ -467,6 +536,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
               <tr className="border-b border-slate-200 bg-slate-50/90 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <th className="px-4 py-3">User</th>
                 <th className="px-4 py-3">LRQAS Role Tag</th>
+                <th className="px-4 py-3">Evaluator Area (Color Code)</th>
                 <th className="px-4 py-3">Presence Privacy</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3 text-right">Actions</th>
@@ -475,13 +545,13 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-10 text-center text-xs text-slate-500">
+                  <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
                     Loading user roster…
                   </td>
                 </tr>
               ) : filteredUsers.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-10 text-center text-xs text-slate-500">
+                  <td colSpan={6} className="px-4 py-10 text-center text-xs text-slate-500">
                     No personnel accounts match the current filter.
                   </td>
                 </tr>
@@ -489,6 +559,7 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
                 filteredUsers.map((u) => {
                   const isSelf = u.id === currentUserId;
                   const isBusy = busyUserId === u.id;
+                  const areaMeta = getEvaluatorAreaMeta(u.evaluatorArea);
                   return (
                     <tr key={u.id} className="transition hover:bg-slate-50/60">
                       <td className="px-4 py-3">
@@ -510,6 +581,8 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
 
                       <td className="px-4 py-3">
                         <select
+                          id={`role-${u.id}`}
+                          name={`role-${u.id}`}
                           aria-label={`Role tag for ${u.fullName}`}
                           disabled={isSelf || isBusy}
                           value={u.systemRole}
@@ -524,7 +597,51 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
                       </td>
 
                       <td className="px-4 py-3">
+                        {u.systemRole === "EVALUATOR" ? (
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="h-2.5 w-2.5 shrink-0 rounded-full"
+                              style={{
+                                backgroundColor: areaMeta ? areaMeta.accentHex : "#cbd5e1",
+                              }}
+                            />
+                            <select
+                              id={`area-${u.id}`}
+                              name={`area-${u.id}`}
+                              aria-label={`Evaluator area for ${u.fullName}`}
+                              disabled={isBusy}
+                              value={u.evaluatorArea ?? ""}
+                              onChange={(e) =>
+                                void handleAreaChange(u, e.target.value as EvaluatorArea | "")
+                              }
+                              style={
+                                areaMeta
+                                  ? {
+                                      backgroundColor: areaMeta.badgeBg,
+                                      borderColor: areaMeta.badgeBorder,
+                                      color: areaMeta.badgeText,
+                                    }
+                                  : undefined
+                              }
+                              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 outline-none transition focus:border-blue-500"
+                            >
+                              <option value="">Unassigned Area</option>
+                              {EVALUATOR_AREA_LIST.map((a) => (
+                                <option key={a.code} value={a.code}>
+                                  {a.shortLabel} — {a.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">—</span>
+                        )}
+                      </td>
+
+                      <td className="px-4 py-3">
                         <select
+                          id={`privacy-${u.id}`}
+                          name={`privacy-${u.id}`}
                           aria-label={`Default privacy for ${u.fullName}`}
                           disabled={isBusy}
                           value={u.defaultPrivacyMode}
@@ -705,6 +822,44 @@ export function AdminUsersPanel({ currentUserId }: { currentUserId: string }) {
                   })}
                 </div>
               </div>
+
+              {/* Evaluator Area Color Picker (when Role Tag === EVALUATOR) */}
+              {systemRole === "EVALUATOR" && (
+                <div>
+                  <label className="mb-1.5 block text-xs font-semibold text-slate-700">
+                    Evaluator Area (Color Code)
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {EVALUATOR_AREA_LIST.map((area) => {
+                      const selected = evaluatorArea === area.code;
+                      return (
+                        <button
+                          type="button"
+                          key={area.code}
+                          onClick={() => setEvaluatorArea(area.code)}
+                          style={{
+                            backgroundColor: selected ? area.badgeBg : "#ffffff",
+                            borderColor: selected ? area.accentHex : "#e2e8f0",
+                            color: selected ? area.badgeText : "#334155",
+                          }}
+                          className="flex items-center justify-between rounded-xl border px-3 py-2 text-left text-xs font-semibold transition"
+                        >
+                          <span className="flex items-center gap-2">
+                            <span
+                              className="h-3 w-3 shrink-0 rounded-full"
+                              style={{ backgroundColor: area.accentHex }}
+                            />
+                            <span>
+                              {area.shortLabel} · {area.name}
+                            </span>
+                          </span>
+                          {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Default Live Presence Privacy */}
               <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">

@@ -179,6 +179,7 @@ describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurren
     expect(createEditor.statusCode).toBe(201);
 
     // Evaluator shares "AJ" initials with Author (Alicia Javier) to test disambiguation
+    // and is assigned Area 4 (Language -> #9333EA) to verify color-coded blind evaluation
     const createEvaluator = await app.inject({
       method: "POST",
       url: "/api/v1/admin/users",
@@ -188,6 +189,7 @@ describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurren
         fullName: "Arturo Jimenez",
         password: evaluatorPassword,
         systemRole: "EVALUATOR",
+        evaluatorArea: "AREA_4",
         defaultPrivacyMode: "INITIALS_ONLY",
         mustChangePassword: false,
       },
@@ -348,17 +350,37 @@ describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurren
         fullName: "Clara Reyes",
         password: tempPw,
         systemRole: "EVALUATOR",
+        evaluatorArea: "AREA_1",
       },
     });
     expect(provRes.statusCode).toBe(201);
     const createdUser = (
       provRes.json() as {
-        user: { id: string; systemRole: string; mustChangePassword: boolean; defaultPrivacyMode: string };
+        user: {
+          id: string;
+          systemRole: string;
+          evaluatorArea: string | null;
+          mustChangePassword: boolean;
+          defaultPrivacyMode: string;
+        };
       }
     ).user;
     expect(createdUser.systemRole).toBe("EVALUATOR");
+    expect(createdUser.evaluatorArea).toBe("AREA_1");
     expect(createdUser.mustChangePassword).toBe(true);
     expect(createdUser.defaultPrivacyMode).toBe("INITIALS_ONLY");
+
+    // Reassign evaluator area AREA_1 -> AREA_3 (Lesson Design)
+    const reareaRes = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/admin/users/${createdUser.id}`,
+      headers: { "x-session-token": adminToken },
+      payload: { evaluatorArea: "AREA_3" },
+    });
+    expect(reareaRes.statusCode).toBe(200);
+    expect((reareaRes.json() as { user: { evaluatorArea: string | null } }).user.evaluatorArea).toBe(
+      "AREA_3"
+    );
 
     // First login reports mustChangePassword=true; change-password clears it
     const firstLogin = await app.inject({
@@ -481,10 +503,13 @@ describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurren
     expect(initialSnap).toBeDefined();
     if (initialSnap?.type === "DIRECTORY_SNAPSHOT") {
       // Arturo Jimenez shares "AJ" with Alicia Javier -> disambiguated as "AJ · 2"
+      // Non-PII Evaluator Area 4 (Language -> #9333EA) remains visible even in blind mode
       const evalProfile = initialSnap.profiles.find((p) => p.isAnonymous && p.initials === "AJ");
       expect(evalProfile).toBeDefined();
       expect(evalProfile?.displayName).toBe("AJ · 2");
       expect(evalProfile?.avatarUrl).toBeNull();
+      expect(evalProfile?.evaluatorArea).toBe("AREA_4");
+      expect(evalProfile?.color).toBe("#9333EA");
     }
 
     // Author live-toggles from FULL_NAME -> INITIALS_ONLY mid-session

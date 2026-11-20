@@ -13,10 +13,12 @@ import {
   decodeJsonPayload,
   encodeBinaryFrame,
   encodeJsonFrame,
+  getEvaluatorAreaMeta,
   PresenceCursorPayloadSchema,
   WS_FRAME,
   type AnonymityPolicy,
   type DirectoryEvent,
+  type EvaluatorArea,
   type PresenceCursorPayload,
   type PrivacyMode,
   type ProjectedActorProfile,
@@ -96,8 +98,12 @@ export function projectParticipantProfile(input: {
   anonymityPolicy: AnonymityPolicy;
   assignedColor: string;
   disambiguator: string | null;
+  evaluatorArea?: EvaluatorArea | string | null;
 }): ProjectedActorProfile {
   const initials = extractInitials(input.fullName);
+  const areaMeta = getEvaluatorAreaMeta(input.evaluatorArea);
+  const effectiveColor = areaMeta ? areaMeta.accentHex : input.assignedColor;
+  const evaluatorArea = areaMeta ? areaMeta.code : null;
   const effectiveAnonymous =
     input.privacyMode === "INITIALS_ONLY" || input.anonymityPolicy === "STRICT_BLIND_REVIEW";
 
@@ -108,9 +114,10 @@ export function projectParticipantProfile(input: {
       displayName: label,
       initials,
       avatarUrl: null, // Strictly strip avatar photo in initials mode
-      color: input.assignedColor,
+      color: effectiveColor,
       disambiguator: input.disambiguator,
       role: input.role,
+      evaluatorArea,
       isAnonymous: true,
     };
   }
@@ -120,9 +127,10 @@ export function projectParticipantProfile(input: {
     displayName: input.fullName,
     initials,
     avatarUrl: input.avatarUrl,
-    color: input.assignedColor,
+    color: effectiveColor,
     disambiguator: input.disambiguator,
     role: input.role,
+    evaluatorArea,
     isAnonymous: false,
   };
 }
@@ -442,6 +450,7 @@ export class PdfSyncGateway {
         disambiguator: documentParticipants.disambiguator,
         fullName: users.fullName,
         avatarUrl: users.avatarUrl,
+        evaluatorArea: users.evaluatorArea,
       })
       .from(documentParticipants)
       .innerJoin(users, eq(documentParticipants.userId, users.id))
@@ -457,6 +466,7 @@ export class PdfSyncGateway {
         anonymityPolicy,
         assignedColor: row.assignedColor,
         disambiguator: row.disambiguator,
+        evaluatorArea: row.evaluatorArea,
       })
     );
 

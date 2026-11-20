@@ -10,6 +10,92 @@ export const SYSTEM_ROLE_LABELS: Record<SystemRole, string> = {
   EDITOR: "Editor",
 };
 
+export const EvaluatorAreaSchema = z.enum(["AREA_1", "AREA_2", "AREA_3", "AREA_4"]);
+export type EvaluatorArea = z.infer<typeof EvaluatorAreaSchema>;
+
+export interface EvaluatorAreaMeta {
+  code: EvaluatorArea;
+  shortLabel: string;
+  compactCode: string;
+  name: string;
+  fullLabel: string;
+  /** Solid high-contrast color for badges, avatars, pins, borders & live cursors */
+  accentHex: string;
+  /** Translucent-friendly highlight fill for PDF text overlays */
+  highlightHex: string;
+  badgeBg: string;
+  badgeText: string;
+  badgeBorder: string;
+}
+
+export const EVALUATOR_AREAS: Record<EvaluatorArea, EvaluatorAreaMeta> = {
+  AREA_1: {
+    code: "AREA_1",
+    shortLabel: "Area 1",
+    compactCode: "A1",
+    name: "Curriculum Alignment",
+    fullLabel: "Area 1 — Curriculum Alignment",
+    accentHex: "#2563EB",
+    highlightHex: "#93C5FD",
+    badgeBg: "#EFF6FF",
+    badgeText: "#1D4ED8",
+    badgeBorder: "#BFDBFE",
+  },
+  AREA_2: {
+    code: "AREA_2",
+    shortLabel: "Area 2",
+    compactCode: "A2",
+    name: "Content",
+    fullLabel: "Area 2 — Content",
+    accentHex: "#059669",
+    highlightHex: "#6EE7B7",
+    badgeBg: "#ECFDF5",
+    badgeText: "#047857",
+    badgeBorder: "#A7F3D0",
+  },
+  AREA_3: {
+    code: "AREA_3",
+    shortLabel: "Area 3",
+    compactCode: "A3",
+    name: "Lesson Design",
+    fullLabel: "Area 3 — Lesson Design",
+    accentHex: "#D97706",
+    highlightHex: "#FDE047",
+    badgeBg: "#FFFBEB",
+    badgeText: "#B45309",
+    badgeBorder: "#FDE68A",
+  },
+  AREA_4: {
+    code: "AREA_4",
+    shortLabel: "Area 4",
+    compactCode: "A4",
+    name: "Language",
+    fullLabel: "Area 4 — Language",
+    accentHex: "#9333EA",
+    highlightHex: "#D8B4FE",
+    badgeBg: "#FAF5FF",
+    badgeText: "#7E22CE",
+    badgeBorder: "#E9D5FF",
+  },
+};
+
+export const EVALUATOR_AREA_LIST: readonly EvaluatorAreaMeta[] = [
+  EVALUATOR_AREAS.AREA_1,
+  EVALUATOR_AREAS.AREA_2,
+  EVALUATOR_AREAS.AREA_3,
+  EVALUATOR_AREAS.AREA_4,
+];
+
+export function getEvaluatorAreaMeta(
+  area: EvaluatorArea | string | null | undefined
+): EvaluatorAreaMeta | null {
+  if (!area) return null;
+  if (area in EVALUATOR_AREAS) {
+    return EVALUATOR_AREAS[area as EvaluatorArea];
+  }
+  return null;
+}
+
 export const RoleSchema = z.enum(["OWNER", "EDITOR", "COMMENTER", "VIEWER"]);
 export type Role = z.infer<typeof RoleSchema>;
 
@@ -94,6 +180,7 @@ export const ProjectedActorProfileSchema = z.object({
   color: z.string().min(4),
   disambiguator: z.string().nullable(),
   role: RoleSchema,
+  evaluatorArea: EvaluatorAreaSchema.nullable().default(null),
   isAnonymous: z.boolean(),
 });
 export type ProjectedActorProfile = z.infer<typeof ProjectedActorProfileSchema>;

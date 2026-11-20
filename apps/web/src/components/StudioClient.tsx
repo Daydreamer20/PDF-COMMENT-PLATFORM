@@ -30,6 +30,7 @@ import {
 import {
   canAnnotate,
   defaultDocumentRoleForSystemRole,
+  getEvaluatorAreaMeta,
   HIGHLIGHT_COLORS,
   SYSTEM_ROLE_LABELS,
   type AnonymityPolicy,
@@ -129,6 +130,11 @@ export function StudioClient({ documentId }: { documentId: string }) {
         setPrivacyMode(meta.me.privacyMode);
         setAnonymityPolicy(meta.document.anonymityPolicy);
         setProfiles(new Map(meta.directory.map((p) => [p.actorId, p])));
+        // Auto-default highlight/comment color to this evaluator's assigned Area color code
+        const myAreaMeta = getEvaluatorAreaMeta(meta.me.evaluatorArea);
+        if (myAreaMeta) {
+          useStudioStore.getState().setHighlightColor(myAreaMeta.highlightHex);
+        }
       } catch (err) {
         if (cancelled) return;
         const status = (err as { status?: number }).status;
@@ -609,6 +615,29 @@ export function StudioClient({ documentId }: { documentId: string }) {
               <span>
                 {SYSTEM_ROLE_LABELS[docMeta.me.systemRole]} ({docMeta.me.role})
               </span>
+              {(() => {
+                const areaMeta = getEvaluatorAreaMeta(docMeta.me.evaluatorArea);
+                if (!areaMeta) return null;
+                return (
+                  <>
+                    <span>·</span>
+                    <span
+                      className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold"
+                      style={{
+                        backgroundColor: areaMeta.badgeBg,
+                        borderColor: areaMeta.badgeBorder,
+                        color: areaMeta.badgeText,
+                      }}
+                    >
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ backgroundColor: areaMeta.accentHex }}
+                      />
+                      {areaMeta.shortLabel} — {areaMeta.name}
+                    </span>
+                  </>
+                );
+              })()}
               {anonymityPolicy === "STRICT_BLIND_REVIEW" && (
                 <>
                   <span>·</span>
@@ -1286,11 +1315,15 @@ export function StudioClient({ documentId }: { documentId: string }) {
                     className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-blue-500"
                   >
                     <option value="">Select from provisioned LRQAS directory…</option>
-                    {directoryUsers.map((u) => (
-                      <option key={u.id} value={u.email}>
-                        {u.fullName} — {SYSTEM_ROLE_LABELS[u.systemRole]} ({u.email})
-                      </option>
-                    ))}
+                    {directoryUsers.map((u) => {
+                      const areaMeta = getEvaluatorAreaMeta(u.evaluatorArea);
+                      return (
+                        <option key={u.id} value={u.email}>
+                          {u.fullName} — {SYSTEM_ROLE_LABELS[u.systemRole]}
+                          {areaMeta ? ` · ${areaMeta.shortLabel} (${areaMeta.name})` : ""} ({u.email})
+                        </option>
+                      );
+                    })}
                   </select>
                 )}
 

@@ -11,6 +11,7 @@ import {
 import {
   COLLABORATOR_PALETTE,
   extractInitials,
+  getEvaluatorAreaMeta,
   ROLE_RANK,
   type AnonymityPolicy,
   type PrivacyMode,
@@ -142,10 +143,12 @@ export async function ensureDocumentParticipant(
     disambiguator = String(colliding.length + 1);
   }
 
+  const areaMeta = getEvaluatorAreaMeta(userRow.evaluatorArea);
   const usedColors = new Set(existingParticipants.map((p) => p.assignedColor));
-  const assignedColor =
-    COLLABORATOR_PALETTE.find((c) => !usedColors.has(c)) ??
-    COLLABORATOR_PALETTE[existingParticipants.length % COLLABORATOR_PALETTE.length];
+  const assignedColor = areaMeta
+    ? areaMeta.accentHex
+    : (COLLABORATOR_PALETTE.find((c) => !usedColors.has(c)) ??
+      COLLABORATOR_PALETTE[existingParticipants.length % COLLABORATOR_PALETTE.length]);
 
   const id = crypto.randomUUID();
   const actorId = crypto.randomUUID();
@@ -197,6 +200,7 @@ export async function getProjectedDirectoryForDocument(
       disambiguator: documentParticipants.disambiguator,
       fullName: users.fullName,
       avatarUrl: users.avatarUrl,
+      evaluatorArea: users.evaluatorArea,
     })
     .from(documentParticipants)
     .innerJoin(users, eq(documentParticipants.userId, users.id))
@@ -214,6 +218,7 @@ export async function getProjectedDirectoryForDocument(
         anonymityPolicy,
         assignedColor: r.assignedColor,
         disambiguator: r.disambiguator,
+        evaluatorArea: r.evaluatorArea,
       })
     ),
   };
@@ -278,6 +283,7 @@ export async function updateParticipantPrivacyMode(
     anonymityPolicy: docRow.anonymityPolicy as AnonymityPolicy,
     assignedColor: part.assignedColor,
     disambiguator: part.disambiguator,
+    evaluatorArea: userRow.evaluatorArea,
   });
 
   await db.insert(auditLogs).values({
