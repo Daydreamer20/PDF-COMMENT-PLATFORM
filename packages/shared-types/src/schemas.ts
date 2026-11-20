@@ -201,6 +201,21 @@ export const PresenceCursorPayloadSchema = z.object({
 });
 export type PresenceCursorPayload = z.infer<typeof PresenceCursorPayloadSchema>;
 
+export const RevisionSummarySchema = z.object({
+  id: z.string().uuid(),
+  revisionNumber: z.number().int().min(1),
+  status: z.enum(["PROCESSING", "READY", "FAILED"]),
+  isPublished: z.boolean(),
+  publishedAt: z.string().nullable(),
+  releaseNote: z.string().nullable(),
+  changedPages: z.array(z.number().int().min(0)).default([]),
+  pageCount: z.number().int().min(1),
+  pageDimensions: z.array(z.object({ width: z.number(), height: z.number() })),
+  byteSize: z.number().int().min(0),
+  createdAt: z.string(),
+});
+export type RevisionSummary = z.infer<typeof RevisionSummarySchema>;
+
 export const DirectoryEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("DIRECTORY_SNAPSHOT"),
@@ -224,6 +239,13 @@ export const DirectoryEventSchema = z.discriminatedUnion("type", [
     supersededById: z.string().nullable(),
     commitSeq: z.number().int().nullable(),
     affectedIds: z.array(z.string()).default([]),
+  }),
+  z.object({
+    type: z.literal("REVISION_PUBLISHED"),
+    revisionId: z.string(),
+    revisionNumber: z.number().int().min(1),
+    changedPages: z.array(z.number().int().min(0)).default([]),
+    releaseNote: z.string().nullable().default(null),
   }),
 ]);
 export type DirectoryEvent = z.infer<typeof DirectoryEventSchema>;

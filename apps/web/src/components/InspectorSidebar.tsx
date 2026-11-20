@@ -30,6 +30,7 @@ import {
   type AnonymityPolicy,
   type EvaluatorArea,
   type ProjectedActorProfile,
+  type RevisionSummary,
   type Role,
 } from "@pdf-collab/shared-types";
 import { useStudioStore } from "@/lib/studio-store";
@@ -38,12 +39,13 @@ interface InspectorSidebarProps {
   role: Role;
   selfActorId: string;
   anonymityPolicy: AnonymityPolicy;
+  revisions: RevisionSummary[];
   annotations: AnnotationSnapshot[];
   threads: ThreadSnapshot[];
   suggestions: SuggestionSnapshot[];
   conflictClusters: SuggestionConflictCluster[];
   profiles: Map<string, ProjectedActorProfile>;
-  onJumpToPage: (pageIndex: number, annotationId: string) => void;
+  onJumpToPage: (pageIndex: number, annotationId?: string, revisionId?: string) => void;
   onReplyThread: (threadId: string, body: string) => void;
   onToggleThreadResolve: (threadId: string, currentlyResolved: boolean) => void;
   onDeleteAnnotation: (annotationId: string) => void;
@@ -115,6 +117,7 @@ export function InspectorSidebar({
   role,
   selfActorId,
   anonymityPolicy,
+  revisions,
   annotations,
   threads,
   suggestions,
@@ -136,6 +139,11 @@ export function InspectorSidebar({
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [busySugId, setBusySugId] = useState<string | null>(null);
   const [areaFilter, setAreaFilter] = useState<"ALL" | EvaluatorArea>("ALL");
+
+  const revNumberById = useMemo(
+    () => new Map(revisions.map((r) => [r.id, r.revisionNumber])),
+    [revisions]
+  );
 
   const annMap = useMemo(() => new Map(annotations.map((a) => [a.id, a])), [annotations]);
   const activeThreads = useMemo(
@@ -359,7 +367,9 @@ export function InspectorSidebar({
                     return (
                       <div
                         key={sug.id}
-                        onClick={() => onJumpToPage(sug.anchor.pageIndex, sug.annotationId)}
+                        onClick={() =>
+                          onJumpToPage(sug.anchor.pageIndex, sug.annotationId, sug.anchor.pdfRevisionId)
+                        }
                         className={`cursor-pointer rounded-lg border bg-white p-2.5 shadow-2xs transition-all ${
                           isSelected
                             ? "border-blue-500 ring-2 ring-blue-100"
@@ -372,9 +382,16 @@ export function InspectorSidebar({
                             profiles={profiles}
                             selfActorId={selfActorId}
                           />
-                          <span className="rounded bg-orange-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-orange-800">
-                            {sug.operation} · p.{sug.anchor.pageIndex + 1}
-                          </span>
+                          <div className="flex items-center gap-1">
+                            {revisions.length > 1 && revNumberById.has(sug.anchor.pdfRevisionId) && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-600">
+                                Rev {revNumberById.get(sug.anchor.pdfRevisionId)}
+                              </span>
+                            )}
+                            <span className="rounded bg-orange-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-orange-800">
+                              {sug.operation} · p.{sug.anchor.pageIndex + 1}
+                            </span>
+                          </div>
                         </div>
 
                         {/* Diff Preview */}
@@ -434,7 +451,9 @@ export function InspectorSidebar({
                   {resolvedSuggestions.map((sug) => (
                     <div
                       key={sug.id}
-                      onClick={() => onJumpToPage(sug.anchor.pageIndex, sug.annotationId)}
+                      onClick={() =>
+                        onJumpToPage(sug.anchor.pageIndex, sug.annotationId, sug.anchor.pdfRevisionId)
+                      }
                       className="cursor-pointer rounded-lg border border-slate-200 bg-slate-50/70 p-2.5"
                     >
                       <div className="mb-1.5 flex items-center justify-between">
@@ -514,10 +533,11 @@ export function InspectorSidebar({
               const rootProfile = profiles.get(ann.authorActorId);
               const rootArea = getEvaluatorAreaMeta(rootProfile?.evaluatorArea);
 
+              const threadRevNum = revNumberById.get(ann.anchor.pdfRevisionId);
               return (
                 <div
                   key={thread.id}
-                  onClick={() => onJumpToPage(ann.anchor.pageIndex, ann.id)}
+                  onClick={() => onJumpToPage(ann.anchor.pageIndex, ann.id, ann.anchor.pdfRevisionId)}
                   className={`cursor-pointer rounded-xl border p-3 transition-all ${
                     isSelected
                       ? "border-blue-500 bg-blue-50/20 ring-2 ring-blue-100"
@@ -538,6 +558,11 @@ export function InspectorSidebar({
                       &ldquo;{ann.anchor.textQuote.exact}&rdquo;
                     </div>
                     <div className="flex shrink-0 items-center gap-1">
+                      {revisions.length > 1 && threadRevNum && (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-600">
+                          Rev {threadRevNum}
+                        </span>
+                      )}
                       <span className="text-[10px] font-medium text-slate-400">
                         p.{ann.anchor.pageIndex + 1}
                       </span>

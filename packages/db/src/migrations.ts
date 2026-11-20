@@ -170,6 +170,18 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS evaluator_area TEXT;
 CREATE INDEX IF NOT EXISTS idx_users_evaluator_area ON users(evaluator_area);
 `,
   },
+  {
+    version: "0005_lrqas_revision_versioning",
+    description: "Add draft/publish workflow, release notes, per-page hashes, and changed page tracking to document_revisions",
+    sql: `
+ALTER TABLE document_revisions ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
+ALTER TABLE document_revisions ADD COLUMN IF NOT EXISTS release_note TEXT;
+ALTER TABLE document_revisions ADD COLUMN IF NOT EXISTS changed_pages JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE document_revisions ADD COLUMN IF NOT EXISTS page_hashes JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE document_revisions ADD COLUMN IF NOT EXISTS uploaded_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL;
+UPDATE document_revisions SET published_at = created_at WHERE published_at IS NULL AND revision_number = 1;
+`,
+  },
 ];
 
 export interface MigrationExecutor {

@@ -35,6 +35,7 @@ import {
   SystemRoleSchema,
   type AnonymityPolicy,
   type EvaluatorArea,
+  type RevisionSummary,
   type Role,
   type SystemRole,
 } from "@pdf-collab/shared-types";
@@ -55,7 +56,10 @@ import {
 import { exportCollaborativePdf } from "./export-service.js";
 import { RailwayFeatureFlagsService } from "./feature-flags.js";
 import {
+  computeInlinePdfPageHashes,
+  diffPageHashes,
   NoopPdfIngestQueue,
+  parsePageRangeSpec,
   stripDangerousPdfActions,
   type IPdfIngestQueue,
 } from "./pdf-queue.js";
@@ -782,6 +786,11 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         pageCount: 1,
         pageDimensions: [],
         status: "PROCESSING",
+        publishedAt: new Date(),
+        releaseNote: "Initial upload",
+        changedPages: [],
+        pageHashes: [],
+        uploadedByUserId: user.id,
       });
 
       await ensureDocumentParticipant(db, {
@@ -824,6 +833,7 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       const { width, height } = p.getSize();
       return { width, height };
     });
+    const pageHashes = computeInlinePdfPageHashes(parsedPdf);
 
     await db.insert(documents).values({
       id: documentId,
@@ -844,6 +854,11 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       pageCount: parsedPdf.getPageCount(),
       pageDimensions,
       status: "READY",
+      publishedAt: new Date(),
+      releaseNote: "Initial upload",
+      changedPages: [],
+      pageHashes,
+      uploadedByUserId: user.id,
     });
 
     await ensureDocumentParticipant(db, {
@@ -864,6 +879,27 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     });
   });
 
+  const serializeRevision = (row: typeof documentRevisions.$inferSelect): RevisionSummary => ({
+    id: row.id,
+    revisionNumber: row.revisionNumber,
+    status: (row.status as "PROCESSING" | "READY" | "FAILED") ?? "READY",
+    isPublished: row.publishedAt !== null || row.revisionNumber === 1,
+    publishedAt: row.publishedAt ? new Date(row.publishedAt).toISOString() : null,
+    releaseNote: row.releaseNote ?? null,
+    changedPages: Array.isArray(row.changedPages)
+      ? (row.changedPages as number[]).map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 0)
+      : [],
+    pageCount: row.pageCount,
+    pageDimensions: Array.isArray(row.pageDimensions)
+      ? (row.pageDimensions as Array<{ width: number; height: number }>)
+      : [],
+    byteSize: row.byteSize,
+    createdAt: new Date(row.createdAt).toISOString(),
+  });
+
+  const canManageRevisions = (systemRole: SystemRole, docRole: Role): boolean =>
+    systemRole !== "EVALUATOR" || canAcceptSuggestions(docRole);
+
   app.get<{ Params: { docId: string } }>("/api/v1/documents/:docId", async (req, reply) => {
     const user = await resolveSessionUser(db, req);
     if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
@@ -875,13 +911,21 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
     const participant = await requireDocumentMember(docId, user.id, user.systemRole, "VIEWER", reply);
     if (!participant) return;
 
-    const [revision] = docRow.activeRevisionId
-      ? await db
-          .select()
-          .from(documentRevisions)
-          .where(eq(documentRevisions.id, docRow.activeRevisionId))
-          .limit(1)
-      : [];
+    const allRevisions = await db
+      .select()
+      .from(documentRevisions)
+      .where(eq(documentRevisions.documentId, docId))
+      .orderBy(asc(documentRevisions.revisionNumber));
+
+    const includeDrafts = canManageRevisions(user.systemRole, participant.role);
+    const visibleRevisions = allRevisions
+      .map(serializeRevision)
+      .filter((r) => includeDrafts || r.isPublished);
+
+    const activeRevRow =
+      allRevisions.find((r) => r.id === docRow.activeRevisionId) ??
+      allRevisions.filter((r) => r.publishedAt !== null || r.revisionNumber === 1).at(-1) ??
+      allRevisions[0];
 
     const directory = await getProjectedDirectoryForDocument(db, docId);
 
@@ -889,14 +933,15 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       document: {
         id: docRow.id,
         title: docRow.title,
-        activeRevisionId: docRow.activeRevisionId,
+        activeRevisionId: activeRevRow?.id ?? docRow.activeRevisionId,
         anonymityPolicy: docRow.anonymityPolicy,
         currentCommitSeq: docRow.currentCommitSeq,
-        status: revision?.status ?? "READY",
-        pageCount: revision?.pageCount ?? 1,
-        pageDimensions: revision?.pageDimensions ?? [],
-        byteSize: revision?.byteSize ?? 0,
+        status: activeRevRow?.status ?? "READY",
+        pageCount: activeRevRow?.pageCount ?? 1,
+        pageDimensions: activeRevRow?.pageDimensions ?? [],
+        byteSize: activeRevRow?.byteSize ?? 0,
       },
+      revisions: visibleRevisions,
       me: {
         actorId: participant.actorId,
         role: participant.role,
@@ -910,6 +955,360 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
       directory: directory.profiles,
     };
   });
+
+  app.get<{ Params: { docId: string } }>("/api/v1/documents/:docId/revisions", async (req, reply) => {
+    const user = await resolveSessionUser(db, req);
+    if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+    const participant = await requireDocumentMember(
+      req.params.docId,
+      user.id,
+      user.systemRole,
+      "VIEWER",
+      reply
+    );
+    if (!participant) return;
+
+    const allRevisions = await db
+      .select()
+      .from(documentRevisions)
+      .where(eq(documentRevisions.documentId, req.params.docId))
+      .orderBy(asc(documentRevisions.revisionNumber));
+
+    const includeDrafts = canManageRevisions(user.systemRole, participant.role);
+    return {
+      revisions: allRevisions
+        .map(serializeRevision)
+        .filter((r) => includeDrafts || r.isPublished),
+    };
+  });
+
+  /**
+   * Upload a new DRAFT revision (either a full revised PDF or specific replacement page(s)).
+   * Drafts remain invisible to Evaluators until explicitly published by an Editor / Owner / Admin.
+   */
+  app.post<{ Params: { docId: string } }>("/api/v1/documents/:docId/revisions", async (req, reply) => {
+    if (!(await enforceRateLimit(req, reply, "doc-revision-upload", 15, 60_000))) return;
+
+    const user = await resolveSessionUser(db, req);
+    if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+    if (user.systemRole === "EVALUATOR") {
+      return reply.code(403).send({
+        error: "REVISION_UPLOAD_FORBIDDEN",
+        message: "Only Authors, Editors, and System Administrators can upload PDF revisions.",
+      });
+    }
+
+    const { docId } = req.params;
+    const participant = await requireDocumentMember(docId, user.id, user.systemRole, "EDITOR", reply);
+    if (!participant) return;
+
+    let rawUploadedPdf: Buffer | null = null;
+    let mode: "full" | "pages" = "full";
+    let targetPagesSpec = "";
+    let releaseNote = "";
+
+    for await (const part of req.parts()) {
+      if (part.type === "file") {
+        rawUploadedPdf = await part.toBuffer();
+      } else {
+        const val = String(part.value ?? "").trim();
+        if (part.fieldname === "mode" && (val === "full" || val === "pages")) {
+          mode = val;
+        } else if (part.fieldname === "targetPages") {
+          targetPagesSpec = val;
+        } else if (part.fieldname === "releaseNote") {
+          releaseNote = val.slice(0, 500);
+        }
+      }
+    }
+
+    if (!rawUploadedPdf) {
+      return reply.code(400).send({ error: "MISSING_FILE", message: "Attach a PDF file." });
+    }
+    if (rawUploadedPdf.subarray(0, 5).toString("ascii") !== "%PDF-") {
+      return reply
+        .code(400)
+        .send({ error: "INVALID_PDF", message: "Uploaded file is not a valid PDF document." });
+    }
+
+    const existingRevs = await db
+      .select()
+      .from(documentRevisions)
+      .where(eq(documentRevisions.documentId, docId))
+      .orderBy(asc(documentRevisions.revisionNumber));
+
+    const latestRev = existingRevs.at(-1);
+    if (!latestRev) {
+      return reply.code(404).send({ error: "BASE_REVISION_NOT_FOUND" });
+    }
+    if (latestRev.status !== "READY") {
+      return reply.code(409).send({
+        error: "PREVIOUS_REVISION_PROCESSING",
+        message: "Wait until the current revision finishes processing before uploading a new one.",
+      });
+    }
+
+    let finalPdfBytes = rawUploadedPdf;
+    let explicitChangedPages: number[] | null = null;
+
+    if (mode === "pages") {
+      let targetIndices: number[];
+      try {
+        targetIndices = parsePageRangeSpec(targetPagesSpec, latestRev.pageCount);
+      } catch (err) {
+        return reply.code(400).send({
+          error: "INVALID_PAGE_RANGE",
+          message: err instanceof Error ? err.message : "Invalid page range specification.",
+        });
+      }
+
+      let replacementDoc: PDFDocument;
+      try {
+        replacementDoc = await PDFDocument.load(rawUploadedPdf, { ignoreEncryption: false });
+      } catch {
+        return reply.code(400).send({
+          error: "CORRUPT_OR_ENCRYPTED_PDF",
+          message: "Could not parse the replacement pages PDF.",
+        });
+      }
+
+      if (replacementDoc.getPageCount() !== targetIndices.length) {
+        return reply.code(400).send({
+          error: "PAGE_COUNT_MISMATCH",
+          message: `You specified ${targetIndices.length} target page(s) (${targetPagesSpec}), but the uploaded PDF has ${replacementDoc.getPageCount()} page(s).`,
+        });
+      }
+
+      // Splice replacement page(s) into a fresh copy of the latest revision so every
+      // untouched page stays byte-identical and preserves its exact geometry.
+      const baseBytes = await objectStore.getBytes(latestRev.storageKey);
+      const baseDoc = await PDFDocument.load(baseBytes, { ignoreEncryption: false });
+      const mergedDoc = await PDFDocument.create();
+      const replaceMap = new Map<number, number>();
+      targetIndices.forEach((targetIdx, srcIdx) => replaceMap.set(targetIdx, srcIdx));
+
+      for (let i = 0; i < baseDoc.getPageCount(); i++) {
+        const replacementSrcIdx = replaceMap.get(i);
+        if (replacementSrcIdx !== undefined) {
+          const [copied] = await mergedDoc.copyPages(replacementDoc, [replacementSrcIdx]);
+          mergedDoc.addPage(copied);
+        } else {
+          const [copied] = await mergedDoc.copyPages(baseDoc, [i]);
+          mergedDoc.addPage(copied);
+        }
+      }
+
+      stripDangerousPdfActions(mergedDoc);
+      finalPdfBytes = Buffer.from(await mergedDoc.save());
+      explicitChangedPages = [...targetIndices].sort((a, b) => a - b);
+    }
+
+    const newRevisionId = crypto.randomUUID();
+    const nextRevisionNumber = latestRev.revisionNumber + 1;
+
+    if (pdfQueue.enabled) {
+      const storedRaw = await objectStore.putPdf(finalPdfBytes);
+
+      await db.insert(documentRevisions).values({
+        id: newRevisionId,
+        documentId: docId,
+        revisionNumber: nextRevisionNumber,
+        sha256Hash: storedRaw.sha256,
+        storageKey: storedRaw.storageKey,
+        byteSize: storedRaw.byteSize,
+        pageCount: latestRev.pageCount,
+        pageDimensions: latestRev.pageDimensions,
+        status: "PROCESSING",
+        publishedAt: null, // Draft until Editor publishes
+        releaseNote: releaseNote || null,
+        changedPages: explicitChangedPages ?? [],
+        pageHashes: [],
+        uploadedByUserId: user.id,
+      });
+
+      await pdfQueue.enqueue({
+        documentId: docId,
+        revisionId: newRevisionId,
+        storageKey: storedRaw.storageKey,
+        sha256Hash: storedRaw.sha256,
+        previousRevisionId: latestRev.id,
+        explicitChangedPages,
+        enqueuedAt: Date.now(),
+      });
+
+      await db.insert(auditLogs).values({
+        documentId: docId,
+        realUserId: user.id,
+        actorId: participant.actorId,
+        action: "REVISION_UPLOADED_DRAFT",
+        metadata: {
+          revisionId: newRevisionId,
+          revisionNumber: nextRevisionNumber,
+          mode,
+          targetPages: targetPagesSpec || null,
+          releaseNote: releaseNote || null,
+        },
+      });
+
+      const [inserted] = await db
+        .select()
+        .from(documentRevisions)
+        .where(eq(documentRevisions.id, newRevisionId))
+        .limit(1);
+
+      return reply.code(202).send({ revision: serializeRevision(inserted!) });
+    }
+
+    // Inline processing mode (local dev / automated test suite)
+    let parsedPdf: PDFDocument;
+    try {
+      parsedPdf = await PDFDocument.load(finalPdfBytes, { ignoreEncryption: false });
+    } catch {
+      return reply
+        .code(400)
+        .send({ error: "CORRUPT_OR_ENCRYPTED_PDF", message: "Could not parse PDF." });
+    }
+
+    const hadDangerousActions = stripDangerousPdfActions(parsedPdf);
+    const bytesToStore = hadDangerousActions ? Buffer.from(await parsedPdf.save()) : finalPdfBytes;
+    const stored = await objectStore.putPdf(bytesToStore);
+    const pageDimensions = parsedPdf.getPages().map((p) => {
+      const { width, height } = p.getSize();
+      return { width, height };
+    });
+    const nextHashes = computeInlinePdfPageHashes(parsedPdf);
+    const prevHashes = Array.isArray(latestRev.pageHashes)
+      ? (latestRev.pageHashes as string[])
+      : [];
+    const changedPages = explicitChangedPages ?? diffPageHashes(prevHashes, nextHashes);
+
+    await db.insert(documentRevisions).values({
+      id: newRevisionId,
+      documentId: docId,
+      revisionNumber: nextRevisionNumber,
+      sha256Hash: stored.sha256,
+      storageKey: stored.storageKey,
+      byteSize: stored.byteSize,
+      pageCount: parsedPdf.getPageCount(),
+      pageDimensions,
+      status: "READY",
+      publishedAt: null, // Draft until Editor publishes
+      releaseNote: releaseNote || null,
+      changedPages,
+      pageHashes: nextHashes,
+      uploadedByUserId: user.id,
+    });
+
+    await db.insert(auditLogs).values({
+      documentId: docId,
+      realUserId: user.id,
+      actorId: participant.actorId,
+      action: "REVISION_UPLOADED_DRAFT",
+      metadata: {
+        revisionId: newRevisionId,
+        revisionNumber: nextRevisionNumber,
+        mode,
+        changedPages,
+        releaseNote: releaseNote || null,
+      },
+    });
+
+    const [inserted] = await db
+      .select()
+      .from(documentRevisions)
+      .where(eq(documentRevisions.id, newRevisionId))
+      .limit(1);
+
+    return reply.code(201).send({ revision: serializeRevision(inserted!) });
+  });
+
+  /**
+   * Editor / Owner / System Admin publishes a READY draft revision to Evaluators.
+   * Broadcasts a non-disruptive REVISION_PUBLISHED event to live WebSocket sessions.
+   */
+  app.post<{ Params: { docId: string; revId: string } }>(
+    "/api/v1/documents/:docId/revisions/:revId/publish",
+    async (req, reply) => {
+      const user = await resolveSessionUser(db, req);
+      if (!user) return reply.code(401).send({ error: "UNAUTHENTICATED" });
+
+      if (user.systemRole === "EVALUATOR") {
+        return reply.code(403).send({
+          error: "PUBLISH_FORBIDDEN",
+          message: "Only Editors, Authors with editor access, or System Administrators can publish revisions.",
+        });
+      }
+
+      const { docId, revId } = req.params;
+      const participant = await requireDocumentMember(docId, user.id, user.systemRole, "EDITOR", reply);
+      if (!participant || !canAcceptSuggestions(participant.role)) return;
+
+      const [rev] = await db
+        .select()
+        .from(documentRevisions)
+        .where(and(eq(documentRevisions.id, revId), eq(documentRevisions.documentId, docId)))
+        .limit(1);
+      if (!rev) return reply.code(404).send({ error: "REVISION_NOT_FOUND" });
+
+      if (rev.status !== "READY") {
+        return reply.code(409).send({
+          error: "REVISION_NOT_READY",
+          message: "Wait until PDF processing finishes before publishing this revision.",
+        });
+      }
+
+      const publishedAt = rev.publishedAt ?? new Date();
+      if (!rev.publishedAt) {
+        await db
+          .update(documentRevisions)
+          .set({ publishedAt })
+          .where(eq(documentRevisions.id, revId));
+      }
+
+      await db
+        .update(documents)
+        .set({ activeRevisionId: revId, updatedAt: new Date() })
+        .where(eq(documents.id, docId));
+
+      const changedPages = Array.isArray(rev.changedPages) ? (rev.changedPages as number[]) : [];
+
+      await db.insert(auditLogs).values({
+        documentId: docId,
+        realUserId: user.id,
+        actorId: participant.actorId,
+        action: "REVISION_PUBLISHED",
+        metadata: {
+          revisionId: revId,
+          revisionNumber: rev.revisionNumber,
+          changedPages,
+          releaseNote: rev.releaseNote ?? null,
+        },
+      });
+
+      await backplane.publish(docBackplaneChannel(docId), {
+        kind: "DIRECTORY_EVENT",
+        documentId: docId,
+        originNodeId: "api-control-plane",
+        event: {
+          type: "REVISION_PUBLISHED",
+          revisionId: revId,
+          revisionNumber: rev.revisionNumber,
+          changedPages,
+          releaseNote: rev.releaseNote ?? null,
+        },
+      });
+
+      const [updatedRev] = await db
+        .select()
+        .from(documentRevisions)
+        .where(eq(documentRevisions.id, revId))
+        .limit(1);
+
+      return { revision: serializeRevision(updatedRev!) };
+    }
+  );
 
   app.get<{ Params: { docId: string; revId: string } }>(
     "/api/v1/documents/:docId/revisions/:revId/status",
@@ -938,12 +1337,24 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         .limit(1);
       if (!rev) return reply.code(404).send({ error: "REVISION_NOT_FOUND" });
 
+      const serialized = serializeRevision(rev);
+      if (!serialized.isPublished && !canManageRevisions(user.systemRole, participant.role)) {
+        return reply.code(403).send({
+          error: "REVISION_NOT_PUBLISHED",
+          message: "This revision is still a draft and has not been published yet.",
+        });
+      }
+
       return {
-        revisionId: rev.id,
-        status: rev.status,
-        pageCount: rev.pageCount,
-        pageDimensions: rev.pageDimensions,
-        byteSize: rev.byteSize,
+        revisionId: serialized.id,
+        revisionNumber: serialized.revisionNumber,
+        status: serialized.status,
+        isPublished: serialized.isPublished,
+        changedPages: serialized.changedPages,
+        releaseNote: serialized.releaseNote,
+        pageCount: serialized.pageCount,
+        pageDimensions: serialized.pageDimensions,
+        byteSize: serialized.byteSize,
       };
     }
   );
@@ -965,6 +1376,13 @@ export async function createApiApp(options: CreateApiAppOptions): Promise<Fastif
         .limit(1);
 
       if (!rev) return reply.code(404).send({ error: "REVISION_NOT_FOUND" });
+      const isPublished = rev.publishedAt !== null || rev.revisionNumber === 1;
+      if (!isPublished && !canManageRevisions(user.systemRole, participant.role)) {
+        return reply.code(403).send({
+          error: "REVISION_NOT_PUBLISHED",
+          message: "This revision is still a draft and has not been published to Evaluators yet.",
+        });
+      }
       if (rev.status === "PROCESSING") {
         return reply.code(409).send({
           error: "REVISION_PROCESSING",

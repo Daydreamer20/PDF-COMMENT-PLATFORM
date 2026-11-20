@@ -175,6 +175,7 @@ def sanitize_and_linearize_pdf(input_path: Path, output_path: Path) -> dict[str,
             "page_dimensions": [
                 {"width": p["width"], "height": p["height"]} for p in page_index
             ],
+            "page_hashes": [p["pageHash"] for p in page_index],
             "pages": page_index,
         }
     finally:
@@ -182,12 +183,19 @@ def sanitize_and_linearize_pdf(input_path: Path, output_path: Path) -> dict[str,
 
 
 def extract_page_geometry_and_text(pdf_path: Path) -> list[dict[str, Any]]:
-    """Extracts page CropBox dimensions and normalized [0, 1] text spans."""
+    """Extracts page CropBox dimensions, word counts, and perceptual+text SHA-256 hashes."""
     pages_meta: list[dict[str, Any]] = []
     with fitz.open(pdf_path) as doc:
         for idx, page in enumerate(doc):
             rect = page.rect
             words = page.get_text("words")
+            # Visual thumbnail + extracted text fingerprint accurately detects both text
+            # and diagram/image edits without false positives from PDF object renumbering.
+            pix = page.get_pixmap(dpi=36, colorspace=fitz.csGRAY, alpha=False)
+            h = hashlib.sha256()
+            h.update(f"{round(rect.width)}x{round(rect.height)}:{page.rotation}:".encode("utf-8"))
+            h.update(page.get_text("text").encode("utf-8"))
+            h.update(pix.samples)
             pages_meta.append(
                 {
                     "pageIndex": idx,
@@ -195,27 +203,33 @@ def extract_page_geometry_and_text(pdf_path: Path) -> list[dict[str, Any]]:
                     "height": rect.height,
                     "rotation": page.rotation,
                     "wordCount": len(words),
+                    "pageHash": h.hexdigest(),
                 }
             )
     return pages_meta
 
 
+def _read_blob(storage_key: str, volume_mount: str | None) -> bytes:
+    if volume_mount:
+        blob_path = Path(volume_mount) / "blobs" / storage_key
+        if not blob_path.exists():
+            blob_path = Path(volume_mount) / storage_key
+        return blob_path.read_bytes()
+    return _bucket_request("GET", storage_key)
+
+
 def process_ingest_job(job: dict[str, Any], pg_conn: Any) -> None:
     revision_id = job["revisionId"]
     storage_key = job["storageKey"]
+    previous_revision_id = job.get("previousRevisionId")
+    explicit_changed_pages = job.get("explicitChangedPages")
     volume_mount = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or os.environ.get("STORAGE_DIR")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         raw_path = Path(tmpdir) / "raw.pdf"
         clean_path = Path(tmpdir) / "clean.pdf"
 
-        if volume_mount:
-            blob_path = Path(volume_mount) / "blobs" / storage_key
-            if not blob_path.exists():
-                blob_path = Path(volume_mount) / storage_key
-            raw_path.write_bytes(blob_path.read_bytes())
-        else:
-            raw_path.write_bytes(_bucket_request("GET", storage_key))
+        raw_path.write_bytes(_read_blob(storage_key, volume_mount))
 
         meta = sanitize_and_linearize_pdf(raw_path, clean_path)
         sanitized_bytes = clean_path.read_bytes()
@@ -228,6 +242,43 @@ def process_ingest_job(job: dict[str, Any], pg_conn: Any) -> None:
         else:
             _bucket_request("PUT", sanitized_key, sanitized_bytes)
 
+        # Compute changed pages relative to the previous revision (for per-page version carousel)
+        changed_pages: list[int] = []
+        if isinstance(explicit_changed_pages, list):
+            changed_pages = sorted({int(p) for p in explicit_changed_pages if int(p) >= 0})
+        elif previous_revision_id:
+            prev_hashes: list[str] = []
+            prev_storage_key: str | None = None
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT storage_key, page_hashes FROM document_revisions WHERE id = %s LIMIT 1",
+                    (previous_revision_id,),
+                )
+                prev_row = cur.fetchone()
+                if prev_row:
+                    prev_storage_key = prev_row[0]
+                    if isinstance(prev_row[1], list) and len(prev_row[1]) > 0:
+                        prev_hashes = [str(x) for x in prev_row[1]]
+
+            # Backfill hashes on-the-fly for older Rev 1 uploads that predated migration 0005
+            if not prev_hashes and prev_storage_key:
+                prev_path = Path(tmpdir) / "prev.pdf"
+                prev_path.write_bytes(_read_blob(prev_storage_key, volume_mount))
+                prev_meta = extract_page_geometry_and_text(prev_path)
+                prev_hashes = [p["pageHash"] for p in prev_meta]
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE document_revisions SET page_hashes = %s::jsonb WHERE id = %s",
+                        (json.dumps(prev_hashes), previous_revision_id),
+                    )
+
+            new_hashes = meta["page_hashes"]
+            changed_pages = [
+                idx
+                for idx, h_val in enumerate(new_hashes)
+                if idx >= len(prev_hashes) or prev_hashes[idx] != h_val
+            ]
+
         with pg_conn.cursor() as cur:
             cur.execute(
                 """
@@ -237,6 +288,8 @@ def process_ingest_job(job: dict[str, Any], pg_conn: Any) -> None:
                        byte_size = %s,
                        page_count = %s,
                        page_dimensions = %s::jsonb,
+                       page_hashes = %s::jsonb,
+                       changed_pages = %s::jsonb,
                        status = 'READY'
                  WHERE id = %s
                 """,
@@ -246,11 +299,16 @@ def process_ingest_job(job: dict[str, Any], pg_conn: Any) -> None:
                     meta["byte_size"],
                     meta["page_count"],
                     json.dumps(meta["page_dimensions"]),
+                    json.dumps(meta["page_hashes"]),
+                    json.dumps(changed_pages),
                     revision_id,
                 ),
             )
         pg_conn.commit()
-        print(f"[pdf-worker] Sanitized & linearized revision={revision_id} pages={meta['page_count']}", flush=True)
+        print(
+            f"[pdf-worker] Sanitized & linearized revision={revision_id} pages={meta['page_count']} changed={len(changed_pages)}",
+            flush=True,
+        )
 
 
 def run_worker_daemon() -> None:

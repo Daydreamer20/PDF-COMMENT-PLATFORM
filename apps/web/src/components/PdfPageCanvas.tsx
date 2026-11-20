@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, MessageSquare } from "lucide-react";
+import { AlertTriangle, ChevronLeft, ChevronRight, Layers, MessageSquare } from "lucide-react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
   hitTestAnnotationsAtPoint,
@@ -16,6 +16,7 @@ import {
   type HybridPdfAnchor,
   type NormalizedQuad,
   type ProjectedActorProfile,
+  type RevisionSummary,
 } from "@pdf-collab/shared-types";
 import type { RemoteCursorBus } from "@/lib/collab-client";
 import { useStudioStore } from "@/lib/studio-store";
@@ -23,7 +24,9 @@ import { RemoteCursorsLayer } from "./RemoteCursorsLayer";
 
 interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy;
+  pdfDocsByRevId: Map<string, PDFDocumentProxy>;
   revisionId: string;
+  pageVersions: RevisionSummary[];
   pageIndex: number; // 0-based
   baseWidth: number;
   baseHeight: number;
@@ -34,6 +37,8 @@ interface PdfPageCanvasProps {
   profiles: Map<string, ProjectedActorProfile>;
   cursorBus: RemoteCursorBus;
   canEdit: boolean;
+  onSelectPageRevision: (pageIndex: number, revisionId: string) => void;
+  onEnsureRevisionPdfLoaded: (revisionId: string) => void;
   onVisibilityChange: (pageIndex: number, isVisible: boolean) => void;
   onPointerMovePage: (pageIndex: number, normX: number, normY: number) => void;
   onTextSelected: (anchor: HybridPdfAnchor, clientX: number, clientY: number, pageRect: DOMRect) => void;
@@ -52,7 +57,9 @@ interface TextSpanItem {
 
 export function PdfPageCanvas({
   pdfDoc,
+  pdfDocsByRevId,
   revisionId,
+  pageVersions,
   pageIndex,
   baseWidth,
   baseHeight,
@@ -63,6 +70,8 @@ export function PdfPageCanvas({
   profiles,
   cursorBus,
   canEdit,
+  onSelectPageRevision,
+  onEnsureRevisionPdfLoaded,
   onVisibilityChange,
   onPointerMovePage,
   onTextSelected,
@@ -73,17 +82,53 @@ export function PdfPageCanvas({
   const textLayerRef = useRef<HTMLDivElement | null>(null);
 
   const [isNearby, setIsNearby] = useState(pageIndex < 2);
+  const touchSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const prevVersionIdxRef = useRef<number>(-1);
+
+  const hasCarousel = pageVersions.length > 1;
+  const activeVersionIdx = Math.max(
+    0,
+    pageVersions.findIndex((v) => v.id === revisionId)
+  );
+  const activeVersion = pageVersions[activeVersionIdx] ?? pageVersions[0];
+  const activePdfDoc =
+    pdfDocsByRevId.get(revisionId) ?? (activeVersionIdx === pageVersions.length - 1 ? pdfDoc : null);
+
+  // Trigger smooth directional CSS slide transition without unmounting the page container/canvas
+  useEffect(() => {
+    const el = containerRef.current;
+    if (el && prevVersionIdxRef.current !== -1 && prevVersionIdxRef.current !== activeVersionIdx) {
+      const cls = activeVersionIdx > prevVersionIdxRef.current ? "carousel-slide-next" : "carousel-slide-prev";
+      el.classList.remove("carousel-slide-next", "carousel-slide-prev");
+      void el.offsetWidth;
+      el.classList.add(cls);
+    }
+    prevVersionIdxRef.current = activeVersionIdx;
+  }, [activeVersionIdx]);
+
+  // Lazily fetch PDF.js proxy for this page's selected revision when nearby
+  useEffect(() => {
+    if (isNearby && !pdfDocsByRevId.has(revisionId)) {
+      onEnsureRevisionPdfLoaded(revisionId);
+    }
+  }, [isNearby, revisionId, pdfDocsByRevId, onEnsureRevisionPdfLoaded]);
+
+  const effectiveBaseWidth =
+    activeVersion?.pageDimensions[pageIndex]?.width ?? baseWidth;
+  const effectiveBaseHeight =
+    activeVersion?.pageDimensions[pageIndex]?.height ?? baseHeight;
+
   const [renderedSize, setRenderedSize] = useState({
-    width: Math.round(baseWidth * zoom),
-    height: Math.round(baseHeight * zoom),
+    width: Math.round(effectiveBaseWidth * zoom),
+    height: Math.round(effectiveBaseHeight * zoom),
   });
 
   useEffect(() => {
     setRenderedSize({
-      width: Math.round(baseWidth * zoom),
-      height: Math.round(baseHeight * zoom),
+      width: Math.round(effectiveBaseWidth * zoom),
+      height: Math.round(effectiveBaseHeight * zoom),
     });
-  }, [baseWidth, baseHeight, zoom]);
+  }, [effectiveBaseWidth, effectiveBaseHeight, zoom]);
   const [textSpans, setTextSpans] = useState<TextSpanItem[]>([]);
   const fullPageTextRef = useRef("");
 
@@ -128,9 +173,9 @@ export function PdfPageCanvas({
 
   // Render PDF page bitmap + selectable text layer when nearby
   useEffect(() => {
-    if (!isNearby) {
+    if (!isNearby || !activePdfDoc) {
       // Release GPU backing canvas texture when scrolled far away
-      if (canvasRef.current) {
+      if (canvasRef.current && !isNearby) {
         canvasRef.current.width = 0;
         canvasRef.current.height = 0;
       }
@@ -139,9 +184,11 @@ export function PdfPageCanvas({
 
     let cancelled = false;
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+    const targetPdf = activePdfDoc;
 
     async function renderPage() {
-      const page = await pdfDoc.getPage(pageIndex + 1);
+      if (pageIndex + 1 > targetPdf.numPages) return;
+      const page = await targetPdf.getPage(pageIndex + 1);
       if (cancelled) return;
 
       const viewport = page.getViewport({ scale: zoom });
@@ -221,9 +268,12 @@ export function PdfPageCanvas({
         // ignore
       }
     };
-  }, [pdfDoc, pageIndex, zoom, isNearby]);
+  }, [activePdfDoc, pageIndex, zoom, isNearby]);
 
-  const pageAnnotations = useMemo(
+  // On unchanged pages (single version), show all page annotations seamlessly.
+  // On changed pages (version carousel active), isolate annotations per revision so
+  // Rev 1 comments remain pixel-anchored to Original Rev 1 while Rev 2 shows clean updated content!
+  const allActiveAnnotationsOnPage = useMemo(
     () =>
       annotations.filter(
         (a) => a.deletedAt === null && a.anchor.pageIndex === pageIndex
@@ -231,10 +281,34 @@ export function PdfPageCanvas({
     [annotations, pageIndex]
   );
 
-  const pageSuggestions = useMemo(
-    () => suggestions.filter((s) => s.anchor.pageIndex === pageIndex),
-    [suggestions, pageIndex]
-  );
+  const annotationCountByRev = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of allActiveAnnotationsOnPage) {
+      counts.set(a.anchor.pdfRevisionId, (counts.get(a.anchor.pdfRevisionId) ?? 0) + 1);
+    }
+    return counts;
+  }, [allActiveAnnotationsOnPage]);
+
+  const pageAnnotations = useMemo(() => {
+    if (!hasCarousel) return allActiveAnnotationsOnPage;
+    return allActiveAnnotationsOnPage.filter((a) => a.anchor.pdfRevisionId === revisionId);
+  }, [allActiveAnnotationsOnPage, hasCarousel, revisionId]);
+
+  const pageSuggestions = useMemo(() => {
+    const onPage = suggestions.filter((s) => s.anchor.pageIndex === pageIndex);
+    if (!hasCarousel) return onPage;
+    return onPage.filter((s) => s.anchor.pdfRevisionId === revisionId);
+  }, [suggestions, pageIndex, hasCarousel, revisionId]);
+
+  const stepCarousel = (delta: -1 | 1) => {
+    if (!hasCarousel) return;
+    const nextIdx = activeVersionIdx + delta;
+    if (nextIdx < 0 || nextIdx >= pageVersions.length) return;
+    const nextRev = pageVersions[nextIdx];
+    if (nextRev) {
+      onSelectPageRevision(pageIndex, nextRev.id);
+    }
+  };
 
   const pageClusters = useMemo(
     () => conflictClusters.filter((c) => c.pageIndex === pageIndex && c.isConflicting),
@@ -357,23 +431,164 @@ export function PdfPageCanvas({
 
   return (
     <div
-      ref={containerRef}
-      data-page-index={pageIndex}
-      onPointerMove={handlePointerMove}
-      onMouseUp={handleMouseUp}
-      className="relative mx-auto mb-6 select-none bg-white shadow-[0_2px_12px_rgba(15,23,42,0.08),0_0_0_1px_rgba(15,23,42,0.06)] transition-shadow"
-      style={{
-        width: renderedSize.width,
-        height: renderedSize.height,
-      }}
+      className="mx-auto mb-8 flex flex-col items-center"
+      style={{ width: renderedSize.width }}
     >
-      {/* Page number margin indicator */}
-      <div className="pointer-events-none absolute -top-5 left-0 text-[11px] font-medium text-slate-400">
-        Page {pageIndex + 1}
-      </div>
+      {/* Page Header / Per-Page Version Carousel Bar */}
+      {hasCarousel ? (
+        <div
+          className="mb-2 flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200/90 bg-white px-3 py-1.5 shadow-2xs"
+          onTouchStart={(e) => {
+            const t = e.touches[0];
+            if (t) touchSwipeStartRef.current = { x: t.clientX, y: t.clientY };
+          }}
+          onTouchEnd={(e) => {
+            const start = touchSwipeStartRef.current;
+            touchSwipeStartRef.current = null;
+            const end = e.changedTouches[0];
+            if (!start || !end) return;
+            const dx = end.clientX - start.x;
+            const dy = end.clientY - start.y;
+            if (Math.abs(dx) > 42 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+              stepCarousel(dx < 0 ? 1 : -1);
+            }
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-bold text-slate-800">Page {pageIndex + 1}</span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+              <Layers className="h-3 w-3" />
+              Updated · {pageVersions.length} versions
+            </span>
+          </div>
 
-      {/* Layer 1: Virtualized High-DPI PDF.js Bitmap Canvas */}
-      <canvas ref={canvasRef} className="block h-full w-full" />
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={activeVersionIdx <= 0}
+              onClick={() => stepCarousel(-1)}
+              title="Swipe to older page version"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:opacity-35"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5">
+              {pageVersions.map((ver, idx) => {
+                const isSelected = ver.id === revisionId;
+                const noteCount = annotationCountByRev.get(ver.id) ?? 0;
+                const isLatest = idx === pageVersions.length - 1;
+                const tag =
+                  ver.revisionNumber === 1
+                    ? "Original"
+                    : !ver.isPublished
+                      ? "Draft"
+                      : isLatest
+                        ? "Updated"
+                        : `Rev ${ver.revisionNumber}`;
+                return (
+                  <button
+                    type="button"
+                    key={ver.id}
+                    onClick={() => onSelectPageRevision(pageIndex, ver.id)}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold transition ${
+                      isSelected
+                        ? "bg-[#0f294a] text-white shadow-2xs"
+                        : "text-slate-600 hover:bg-white hover:text-slate-900"
+                    }`}
+                  >
+                    <span>
+                      Rev {ver.revisionNumber} · {tag}
+                    </span>
+                    {noteCount > 0 && (
+                      <span
+                        className={`rounded-full px-1 text-[9px] font-bold ${
+                          isSelected
+                            ? "bg-white/20 text-white"
+                            : "bg-slate-200 text-slate-700"
+                        }`}
+                      >
+                        {noteCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              disabled={activeVersionIdx >= pageVersions.length - 1}
+              onClick={() => stepCarousel(1)}
+              title="Swipe to newer page version"
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-50 disabled:opacity-35"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="mb-1.5 flex w-full items-center justify-between text-[11px] font-medium text-slate-400">
+          <span>Page {pageIndex + 1}</span>
+        </div>
+      )}
+
+      {/* Page Surface Wrapper with Side Carousel Arrows & Touch Swipe */}
+      <div className="relative flex w-full items-center justify-center">
+        {hasCarousel && activeVersionIdx > 0 && (
+          <button
+            type="button"
+            onClick={() => stepCarousel(-1)}
+            title={`Swipe left to Rev ${pageVersions[activeVersionIdx - 1]?.revisionNumber}`}
+            className="absolute -left-11 top-1/2 z-30 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-slate-200 bg-white/95 text-slate-700 shadow-md transition hover:scale-105 hover:border-[#0f294a] hover:text-[#0f294a]"
+          >
+            <ChevronLeft className="h-5 w-5" />
+          </button>
+        )}
+
+        <div
+          ref={containerRef}
+          data-page-index={pageIndex}
+          onPointerMove={handlePointerMove}
+          onMouseUp={handleMouseUp}
+          onTouchStart={(e) => {
+            if (!hasCarousel) return;
+            const t = e.touches[0];
+            if (t) touchSwipeStartRef.current = { x: t.clientX, y: t.clientY };
+          }}
+          onTouchEnd={(e) => {
+            if (!hasCarousel) return;
+            const start = touchSwipeStartRef.current;
+            touchSwipeStartRef.current = null;
+            const end = e.changedTouches[0];
+            if (!start || !end) return;
+            const dx = end.clientX - start.x;
+            const dy = end.clientY - start.y;
+            if (Math.abs(dx) > 54 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+              stepCarousel(dx < 0 ? 1 : -1);
+            }
+          }}
+          className={`relative select-none bg-white shadow-[0_2px_12px_rgba(15,23,42,0.08),0_0_0_1px_rgba(15,23,42,0.06)] transition-shadow ${
+            hasCarousel && activeVersionIdx < pageVersions.length - 1
+              ? "ring-2 ring-amber-400/70"
+              : hasCarousel
+                ? "ring-2 ring-blue-500/45"
+                : ""
+          }`}
+          style={{
+            width: renderedSize.width,
+            height: renderedSize.height,
+          }}
+        >
+          {/* Loading shimmer while lazily streaming alternate revision page via HTTP 206 */}
+          {!activePdfDoc && (
+            <div className="absolute inset-0 z-30 flex items-center justify-center bg-white/85 text-xs font-medium text-slate-500 backdrop-blur-[1px]">
+              Loading Rev {activeVersion?.revisionNumber ?? ""} page…
+            </div>
+          )}
+
+          {/* Layer 1: Virtualized High-DPI PDF.js Bitmap Canvas */}
+          <canvas ref={canvasRef} className="block h-full w-full" />
 
       {/* Layer 2: Interactive Annotation & Suggestion Overlay */}
       <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
@@ -563,6 +778,43 @@ export function PdfPageCanvas({
         cursorBus={cursorBus}
         profiles={profiles}
       />
+        </div>
+
+        {hasCarousel && activeVersionIdx < pageVersions.length - 1 && (
+          <button
+            type="button"
+            onClick={() => stepCarousel(1)}
+            title={`Swipe right to Rev ${pageVersions[activeVersionIdx + 1]?.revisionNumber}`}
+            className="absolute -right-11 top-1/2 z-30 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full border border-slate-200 bg-white/95 text-slate-700 shadow-md transition hover:scale-105 hover:border-[#0f294a] hover:text-[#0f294a]"
+          >
+            <ChevronRight className="h-5 w-5" />
+          </button>
+        )}
+      </div>
+
+      {/* Carousel Footer Indicator Dots */}
+      {hasCarousel && (
+        <div className="mt-2 flex items-center gap-2 text-[10px] text-slate-500">
+          <div className="flex items-center gap-1">
+            {pageVersions.map((ver) => (
+              <button
+                key={ver.id}
+                type="button"
+                aria-label={`Switch Page ${pageIndex + 1} to Revision ${ver.revisionNumber}`}
+                onClick={() => onSelectPageRevision(pageIndex, ver.id)}
+                className={`h-1.5 rounded-full transition-all ${
+                  ver.id === revisionId ? "w-5 bg-[#0f294a]" : "w-1.5 bg-slate-300 hover:bg-slate-400"
+                }`}
+              />
+            ))}
+          </div>
+          <span>
+            {activeVersionIdx < pageVersions.length - 1
+              ? `Viewing Rev ${activeVersion?.revisionNumber} (Original) — swipe right to see updated page`
+              : `Viewing Rev ${activeVersion?.revisionNumber} (Latest) — swipe left to compare original page`}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

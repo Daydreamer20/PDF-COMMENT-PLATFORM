@@ -63,6 +63,7 @@ export interface CollabCallbacks {
   onActivePresenceSummary: (activeActors: Map<string, { pageIndex: number | null; idle: boolean }>) => void;
   onServerError: (code: string, message: string) => void;
   onSuggestionEvent?: (event: Extract<DirectoryEvent, { type: "SUGGESTION_STATE_CHANGED" }>) => void;
+  onRevisionPublished?: (event: Extract<DirectoryEvent, { type: "REVISION_PUBLISHED" }>) => void;
 }
 
 export class CollaborativeSessionClient {
@@ -289,6 +290,8 @@ export class CollaborativeSessionClient {
             }
           } else if (dirEvent.type === "SUGGESTION_STATE_CHANGED") {
             this.callbacks.onSuggestionEvent?.(dirEvent);
+          } else if (dirEvent.type === "REVISION_PUBLISHED") {
+            this.callbacks.onRevisionPublished?.(dirEvent);
           }
           return;
         }

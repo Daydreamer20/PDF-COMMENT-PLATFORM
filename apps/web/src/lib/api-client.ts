@@ -3,6 +3,7 @@ import type {
   EvaluatorArea,
   PrivacyMode,
   ProjectedActorProfile,
+  RevisionSummary,
   Role,
   SystemRole,
 } from "@pdf-collab/shared-types";
@@ -138,6 +139,7 @@ export interface DocumentDetailResponse {
     pageDimensions: Array<{ width: number; height: number }>;
     byteSize: number;
   };
+  revisions: RevisionSummary[];
   me: {
     actorId: string;
     role: Role;
@@ -288,11 +290,44 @@ export const apiClient = {
   getRevisionStatus: (docId: string, revId: string) =>
     requestJson<{
       revisionId: string;
+      revisionNumber: number;
       status: "PROCESSING" | "READY" | "FAILED";
+      isPublished: boolean;
+      changedPages: number[];
+      releaseNote: string | null;
       pageCount: number;
       pageDimensions: Array<{ width: number; height: number }>;
       byteSize: number;
     }>(`/api/v1/documents/${docId}/revisions/${revId}/status`),
+
+  listRevisions: (docId: string) =>
+    requestJson<{ revisions: RevisionSummary[] }>(`/api/v1/documents/${docId}/revisions`),
+
+  uploadRevision: async (
+    docId: string,
+    input: {
+      file: File;
+      mode: "full" | "pages";
+      targetPages?: string;
+      releaseNote?: string;
+    }
+  ) => {
+    const form = new FormData();
+    form.append("mode", input.mode);
+    if (input.targetPages) form.append("targetPages", input.targetPages);
+    if (input.releaseNote) form.append("releaseNote", input.releaseNote);
+    form.append("file", input.file, input.file.name);
+    return requestJson<{ revision: RevisionSummary }>(`/api/v1/documents/${docId}/revisions`, {
+      method: "POST",
+      body: form,
+    });
+  },
+
+  publishRevision: (docId: string, revId: string) =>
+    requestJson<{ revision: RevisionSummary }>(
+      `/api/v1/documents/${docId}/revisions/${revId}/publish`,
+      { method: "POST", body: "{}" }
+    ),
 
   acceptSuggestion: (docId: string, suggestionId: string, expectedVersion?: number) =>
     requestJson<{

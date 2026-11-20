@@ -73,6 +73,13 @@ export const documentRevisions = pgTable(
     pageCount: integer("page_count").notNull().default(1),
     pageDimensions: jsonb("page_dimensions").notNull().default([]),
     status: text("status").notNull().default("READY"),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    releaseNote: text("release_note"),
+    changedPages: jsonb("changed_pages").notNull().default([]),
+    pageHashes: jsonb("page_hashes").notNull().default([]),
+    uploadedByUserId: uuid("uploaded_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("idx_revisions_doc").on(table.documentId)]

@@ -992,4 +992,172 @@ describe("LRQAS Platform Integration, System Admin RBAC, Privacy & OCC Concurren
     await releaseC!();
     await lock.close();
   });
+
+  it("supports draft page-replacement & full revisions, isolates drafts from Evaluators, and broadcasts REVISION_PUBLISHED on Editor release", async () => {
+    // 1. Build a 1-page replacement PDF for Page 2 of sampleDocId
+    const replDoc = await PDFDocument.create();
+    const font = await replDoc.embedFont(StandardFonts.Helvetica);
+    const replPage = replDoc.addPage([612, 792]);
+    replPage.drawText("Updated Page 2 — Revised Learning Rubric (Rev 2)", {
+      x: 48,
+      y: 720,
+      size: 14,
+      font,
+    });
+    const replBytes = Buffer.from(await replDoc.save());
+
+    const buildRevisionForm = (fields: Record<string, string>, filename: string, pdfBytes: Buffer) => {
+      const boundary = `----lrqas-rev-${crypto.randomBytes(8).toString("hex")}`;
+      const chunks: Buffer[] = [];
+      for (const [k, v] of Object.entries(fields)) {
+        chunks.push(
+          Buffer.from(
+            `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`,
+            "utf8"
+          )
+        );
+      }
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/pdf\r\n\r\n`,
+          "utf8"
+        )
+      );
+      chunks.push(pdfBytes);
+      chunks.push(Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"));
+      return { boundary, payload: Buffer.concat(chunks) };
+    };
+
+    // 2. Evaluator must be blocked (403) from uploading revisions
+    const evalForm = buildRevisionForm({ mode: "pages", targetPages: "2" }, "page2.pdf", replBytes);
+    const evalUploadAttempt = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/revisions`,
+      headers: {
+        "x-session-token": evaluatorToken,
+        "content-type": `multipart/form-data; boundary=${evalForm.boundary}`,
+      },
+      payload: evalForm.payload,
+    });
+    expect(evalUploadAttempt.statusCode).toBe(403);
+
+    // 3. Author uploads Page 2 replacement as a DRAFT (Rev 2)
+    const draftForm = buildRevisionForm(
+      { mode: "pages", targetPages: "2", releaseNote: "Revised Page 2 rubric per Area 2 feedback" },
+      "page2-rev2.pdf",
+      replBytes
+    );
+    const draftRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/revisions`,
+      headers: {
+        "x-session-token": authorToken,
+        "content-type": `multipart/form-data; boundary=${draftForm.boundary}`,
+      },
+      payload: draftForm.payload,
+    });
+    expect(draftRes.statusCode).toBe(201);
+    const draftRev = (
+      draftRes.json() as {
+        revision: {
+          id: string;
+          revisionNumber: number;
+          isPublished: boolean;
+          changedPages: number[];
+          pageCount: number;
+          releaseNote: string | null;
+        };
+      }
+    ).revision;
+    expect(draftRev.revisionNumber).toBe(2);
+    expect(draftRev.isPublished).toBe(false);
+    expect(draftRev.changedPages).toEqual([1]); // 0-based index for Page 2
+    expect(draftRev.pageCount).toBe(2);
+    expect(draftRev.releaseNote).toContain("Revised Page 2");
+
+    // 4. Evaluator CANNOT see draft Rev 2 in document metadata or fetch its bytes (403)
+    const evalDocBefore = await app.inject({
+      method: "GET",
+      url: `/api/v1/documents/${sampleDocId}`,
+      headers: { "x-session-token": evaluatorToken },
+    });
+    expect(evalDocBefore.statusCode).toBe(200);
+    expect((evalDocBefore.json() as { revisions: unknown[] }).revisions).toHaveLength(1);
+
+    const evalDraftFile = await app.inject({
+      method: "GET",
+      url: `/api/v1/documents/${sampleDocId}/revisions/${draftRev.id}/file`,
+      headers: { "x-session-token": evaluatorToken },
+    });
+    expect(evalDraftFile.statusCode).toBe(403);
+
+    // Editor CAN preview draft Rev 2 bytes before publishing
+    const editorDraftFile = await app.inject({
+      method: "GET",
+      url: `/api/v1/documents/${sampleDocId}/revisions/${draftRev.id}/file`,
+      headers: { "x-session-token": editorToken },
+    });
+    expect(editorDraftFile.statusCode).toBe(200);
+
+    // 5. Connect Evaluator over WebSocket, then Editor publishes Rev 2 -> live REVISION_PUBLISHED frame!
+    const evalTicket = await getWsTicket(evaluatorToken, sampleDocId);
+    const evalDirEvents: DirectoryEvent[] = [];
+    const evalWs = new WebSocket(wsUrl);
+    await new Promise<void>((resolve) => evalWs.once("open", resolve));
+    evalWs.on("message", (raw) => {
+      const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+      const { type, payload } = decodeFrame(new Uint8Array(buf));
+      if (type === WS_FRAME.DIRECTORY) {
+        evalDirEvents.push(decodeJsonPayload<DirectoryEvent>(payload));
+      }
+    });
+    evalWs.send(encodeJsonFrame(WS_FRAME.AUTH, { ticket: evalTicket }));
+    await new Promise<void>((resolve) => setTimeout(resolve, 120));
+
+    // Evaluator cannot publish (403)
+    const evalPubAttempt = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/revisions/${draftRev.id}/publish`,
+      headers: { "x-session-token": evaluatorToken },
+    });
+    expect(evalPubAttempt.statusCode).toBe(403);
+
+    // Editor publishes Rev 2
+    const publishRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/documents/${sampleDocId}/revisions/${draftRev.id}/publish`,
+      headers: { "x-session-token": editorToken },
+    });
+    expect(publishRes.statusCode).toBe(200);
+    expect((publishRes.json() as { revision: { isPublished: boolean } }).revision.isPublished).toBe(
+      true
+    );
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 150));
+
+    const pubEvent = evalDirEvents.find((e) => e.type === "REVISION_PUBLISHED");
+    expect(pubEvent).toBeDefined();
+    if (pubEvent?.type === "REVISION_PUBLISHED") {
+      expect(pubEvent.revisionId).toBe(draftRev.id);
+      expect(pubEvent.revisionNumber).toBe(2);
+      expect(pubEvent.changedPages).toEqual([1]);
+    }
+
+    // Evaluator now sees BOTH Rev 1 (Original) and Rev 2 (Updated) and can stream Rev 2 cleanly
+    const evalDocAfter = await app.inject({
+      method: "GET",
+      url: `/api/v1/documents/${sampleDocId}`,
+      headers: { "x-session-token": evaluatorToken },
+    });
+    expect((evalDocAfter.json() as { revisions: unknown[] }).revisions).toHaveLength(2);
+
+    const evalRev2File = await app.inject({
+      method: "GET",
+      url: `/api/v1/documents/${sampleDocId}/revisions/${draftRev.id}/file`,
+      headers: { "x-session-token": evaluatorToken },
+    });
+    expect(evalRev2File.statusCode).toBe(200);
+
+    evalWs.close();
+  });
 });

@@ -37,6 +37,7 @@ import {
   type HybridPdfAnchor,
   type PrivacyMode,
   type ProjectedActorProfile,
+  type RevisionSummary,
   type SuggestionOperation,
 } from "@pdf-collab/shared-types";
 import {
@@ -49,14 +50,29 @@ import { CollaborativeSessionClient, type ConnectionState } from "@/lib/collab-c
 import { useStudioStore } from "@/lib/studio-store";
 import { InspectorSidebar } from "./InspectorSidebar";
 import { PdfPageCanvas } from "./PdfPageCanvas";
+import { RevisionsModal } from "./RevisionsModal";
 
 export function StudioClient({ documentId }: { documentId: string }) {
   const router = useRouter();
   const [docMeta, setDocMeta] = useState<DocumentDetailResponse | null>(null);
-  const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [revisions, setRevisions] = useState<RevisionSummary[]>([]);
+  const [viewingRevisionId, setViewingRevisionId] = useState<string>("");
+  const [pageRevisionOverrides, setPageRevisionOverrides] = useState<Record<number, string>>({});
+  const [pdfDocsByRevId, setPdfDocsByRevId] = useState<Map<string, PDFDocumentProxy>>(new Map());
+  const [showRevisionsModal, setShowRevisionsModal] = useState(false);
+  const [pendingPublishedBanner, setPendingPublishedBanner] = useState<{
+    revisionId: string;
+    revisionNumber: number;
+    changedPages: number[];
+    releaseNote: string | null;
+  } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pageJumpInput, setPageJumpInput] = useState("1");
   const [currentVisiblePage, setCurrentVisiblePage] = useState(1);
+
+  const loadingRevIdsRef = useRef<Set<string>>(new Set());
+  const pdfDocsRef = useRef<Map<string, PDFDocumentProxy>>(new Map());
+  pdfDocsRef.current = pdfDocsByRevId;
 
   const [connState, setConnState] = useState<ConnectionState>("CONNECTING");
   const [crdtState, setCrdtState] = useState<DocumentCrdtState>({
@@ -127,6 +143,8 @@ export function StudioClient({ documentId }: { documentId: string }) {
         const meta = await apiClient.getDocument(documentId);
         if (cancelled) return;
         setDocMeta(meta);
+        setRevisions(meta.revisions ?? []);
+        setViewingRevisionId(meta.document.activeRevisionId);
         setPrivacyMode(meta.me.privacyMode);
         setAnonymityPolicy(meta.document.anonymityPolicy);
         setProfiles(new Map(meta.directory.map((p) => [p.actorId, p])));
@@ -179,6 +197,8 @@ export function StudioClient({ documentId }: { documentId: string }) {
                 }
               : prev
           );
+          const listRes = await apiClient.listRevisions(docMeta!.document.id).catch(() => null);
+          if (listRes && !cancelled) setRevisions(listRes.revisions);
           return;
         }
         if (st.status === "FAILED") {
@@ -205,57 +225,76 @@ export function StudioClient({ documentId }: { documentId: string }) {
     };
   }, [docMeta?.document.id, docMeta?.document.activeRevisionId, docMeta?.document.status]);
 
-  // 2. Load PDF.js Document ONLY once revision status is READY (Web Worker + Range Streaming + Scripting Disabled)
+  // 2. Lazy Multi-Revision PDF.js Loader (Web Worker + HTTP 206 Range Streaming + Scripting Disabled)
+  const ensureRevisionPdfLoaded = useCallback(
+    async (revId: string) => {
+      const docId = docMetaRef.current?.document.id;
+      if (!docId || !revId) return;
+      if (pdfDocsRef.current.has(revId) || loadingRevIdsRef.current.has(revId)) return;
+
+      loadingRevIdsRef.current.add(revId);
+      try {
+        const pdfjs = await import("pdfjs-dist");
+        pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+
+        const url = apiClient.getPdfStreamUrl(docId, revId);
+        const task = pdfjs.getDocument({
+          url,
+          withCredentials: true,
+          httpHeaders: buildAuthHeaders(),
+          disableRange: false,
+          disableStream: false,
+          // Security hardening: disable embedded PDF JavaScript execution
+          isEvalSupported: false,
+        });
+
+        const proxy = await task.promise;
+        setPdfDocsByRevId((prev) => {
+          const next = new Map(prev);
+          next.set(revId, proxy);
+          return next;
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "PDF renderer failed to load file";
+        if (msg.includes("(409)") && revId === docMetaRef.current?.document.activeRevisionId) {
+          setDocMeta((prev) =>
+            prev ? { ...prev, document: { ...prev.document, status: "PROCESSING" } } : prev
+          );
+          return;
+        }
+        if (revId === docMetaRef.current?.document.activeRevisionId) {
+          setLoadError(msg);
+        } else {
+          pushToast({ tone: "error", title: "Could not load page revision", detail: msg });
+        }
+      } finally {
+        loadingRevIdsRef.current.delete(revId);
+      }
+    },
+    [pushToast]
+  );
+
+  // Load currently selected viewing revision PDF proxy as soon as READY
+  const activeViewingRevision = useMemo(
+    () => revisions.find((r) => r.id === viewingRevisionId) ?? revisions.at(-1) ?? null,
+    [revisions, viewingRevisionId]
+  );
+
   useEffect(() => {
-    if (!docMeta || docMeta.document.status !== "READY") return;
-    let cancelled = false;
-    let loadedProxy: PDFDocumentProxy | null = null;
+    if (!docMeta || !viewingRevisionId) return;
+    const revStatus = activeViewingRevision?.status ?? docMeta.document.status;
+    if (revStatus !== "READY") return;
+    void ensureRevisionPdfLoaded(viewingRevisionId);
+  }, [docMeta?.document.id, docMeta?.document.status, viewingRevisionId, activeViewingRevision?.status, ensureRevisionPdfLoaded]);
 
-    async function loadPdf() {
-      const pdfjs = await import("pdfjs-dist");
-      pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
-
-      const url = apiClient.getPdfStreamUrl(
-        docMeta!.document.id,
-        docMeta!.document.activeRevisionId
-      );
-      const task = pdfjs.getDocument({
-        url,
-        withCredentials: true,
-        httpHeaders: buildAuthHeaders(),
-        disableRange: false,
-        disableStream: false,
-        // Security hardening: disable embedded PDF JavaScript execution
-        isEvalSupported: false,
-      });
-
-      const proxy = await task.promise;
-      if (cancelled) {
-        void proxy.destroy();
-        return;
-      }
-      loadedProxy = proxy;
-      setPdfDoc(proxy);
-    }
-
-    loadPdf().catch((err) => {
-      if (cancelled) return;
-      const msg = err instanceof Error ? err.message : "PDF renderer failed to load file";
-      // Defensive fallback: if a race still returns 409 PROCESSING, switch back to polling cleanly
-      if (msg.includes("(409)")) {
-        setDocMeta((prev) =>
-          prev ? { ...prev, document: { ...prev.document, status: "PROCESSING" } } : prev
-        );
-        return;
-      }
-      setLoadError(msg);
-    });
-
+  // Destroy all cached PDF.js proxies cleanly on unmount
+  useEffect(() => {
     return () => {
-      cancelled = true;
-      void loadedProxy?.destroy();
+      for (const proxy of pdfDocsRef.current.values()) {
+        void proxy.destroy();
+      }
     };
-  }, [docMeta?.document.id, docMeta?.document.activeRevisionId, docMeta?.document.status]);
+  }, []);
 
   const docMetaRef = useRef<DocumentDetailResponse | null>(null);
   docMetaRef.current = docMeta;
@@ -298,6 +337,25 @@ export function StudioClient({ documentId }: { documentId: string }) {
                   : undefined,
             });
           }
+        },
+        onRevisionPublished: (ev) => {
+          void apiClient.listRevisions(meta.document.id).then((res) => {
+            setRevisions(res.revisions);
+            setDocMeta((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    document: { ...prev.document, activeRevisionId: ev.revisionId },
+                  }
+                : prev
+            );
+          });
+          setPendingPublishedBanner({
+            revisionId: ev.revisionId,
+            revisionNumber: ev.revisionNumber,
+            changedPages: ev.changedPages,
+            releaseNote: ev.releaseNote,
+          });
         },
       }
     );
@@ -372,14 +430,36 @@ export function StudioClient({ documentId }: { documentId: string }) {
   };
 
   const handleJumpToPage = useCallback(
-    (pageIndex: number, annotationId?: string) => {
+    (pageIndex: number, annotationId?: string, revisionId?: string) => {
+      if (revisionId) {
+        setPageRevisionOverrides((prev) => ({ ...prev, [pageIndex]: revisionId }));
+        void ensureRevisionPdfLoaded(revisionId);
+      }
       const pageEl = scrollContainerRef.current?.querySelector(
         `[data-page-index="${pageIndex}"]`
       );
       pageEl?.scrollIntoView({ behavior: "smooth", block: "center" });
       if (annotationId) selectAnnotation(annotationId, true);
     },
-    [selectAnnotation]
+    [selectAnnotation, ensureRevisionPdfLoaded]
+  );
+
+  const handleSelectPageRevision = useCallback(
+    (pageIndex: number, revId: string) => {
+      setPageRevisionOverrides((prev) => ({ ...prev, [pageIndex]: revId }));
+      void ensureRevisionPdfLoaded(revId);
+    },
+    [ensureRevisionPdfLoaded]
+  );
+
+  const handleSelectViewingRevision = useCallback(
+    (revId: string) => {
+      setViewingRevisionId(revId);
+      setPageRevisionOverrides({});
+      setPendingPublishedBanner(null);
+      void ensureRevisionPdfLoaded(revId);
+    },
+    [ensureRevisionPdfLoaded]
   );
 
   const handleTextSelected = useCallback(
@@ -550,6 +630,27 @@ export function StudioClient({ documentId }: { documentId: string }) {
     }
   };
 
+  const readyRevisionsUpToView = useMemo(() => {
+    const viewIdx = revisions.findIndex((r) => r.id === viewingRevisionId);
+    const slice = viewIdx >= 0 ? revisions.slice(0, viewIdx + 1) : revisions;
+    return slice.filter((r) => r.status === "READY");
+  }, [revisions, viewingRevisionId]);
+
+  const updatedPagesInView = useMemo(() => {
+    const set = new Set<number>();
+    for (const r of readyRevisionsUpToView) {
+      if (r.revisionNumber > 1) {
+        for (const p of r.changedPages) set.add(p);
+      }
+    }
+    return Array.from(set).sort((a, b) => a - b);
+  }, [readyRevisionsUpToView]);
+
+  const draftRevisionsCount = useMemo(
+    () => revisions.filter((r) => !r.isPublished).length,
+    [revisions]
+  );
+
   if (loadError) {
     return (
       <div className="flex h-screen flex-col items-center justify-center gap-3 p-6 text-center">
@@ -573,8 +674,12 @@ export function StudioClient({ documentId }: { documentId: string }) {
 
   const selfProjected = profiles.get(docMeta.me.actorId);
   const canEdit = canAnnotate(docMeta.me.role);
-  const pageDims = docMeta.document.pageDimensions;
-  const pageCount = pdfDoc?.numPages ?? docMeta.document.pageCount;
+  const pdfDoc = pdfDocsByRevId.get(viewingRevisionId) ?? null;
+
+  const pageDims = activeViewingRevision?.pageDimensions?.length
+    ? activeViewingRevision.pageDimensions
+    : docMeta.document.pageDimensions;
+  const pageCount = pdfDoc?.numPages ?? activeViewingRevision?.pageCount ?? docMeta.document.pageCount;
 
   const activePeers = Array.from(profiles.values()).filter(
     (p) => p.actorId === docMeta.me.actorId || activePresence.has(p.actorId)
@@ -737,6 +842,40 @@ export function StudioClient({ documentId }: { documentId: string }) {
             })}
           </div>
 
+          {/* Revisions & Updated-Pages Controls */}
+          {updatedPagesInView.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const nextChanged =
+                  updatedPagesInView.find((p) => p + 1 > currentVisiblePage) ??
+                  updatedPagesInView[0];
+                if (nextChanged !== undefined) {
+                  handleJumpToPage(nextChanged);
+                }
+              }}
+              title={`Jump to updated pages: ${updatedPagesInView.map((p) => `p.${p + 1}`).join(", ")}`}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+            >
+              <Layers className="h-3.5 w-3.5 text-amber-700" />
+              <span>{updatedPagesInView.length} updated</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowRevisionsModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <Layers className="h-3.5 w-3.5 text-[#0f294a]" />
+            <span>Rev {activeViewingRevision?.revisionNumber ?? 1}</span>
+            {draftRevisionsCount > 0 && (
+              <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                {draftRevisionsCount} Draft
+              </span>
+            )}
+          </button>
+
           {/* Export Dropdown */}
           <div className="relative">
             <button
@@ -783,6 +922,41 @@ export function StudioClient({ documentId }: { documentId: string }) {
           </button>
         </div>
       </header>
+
+      {/* ==================== NON-DISRUPTIVE LIVE REVISION PUBLISHED BANNER ==================== */}
+      {pendingPublishedBanner && pendingPublishedBanner.revisionId !== viewingRevisionId && (
+        <div className="z-30 flex flex-wrap items-center justify-between gap-3 border-b border-blue-200 bg-blue-50 px-4 py-2 text-xs text-blue-950">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 shrink-0 text-blue-700" />
+            <span>
+              <strong>Revision {pendingPublishedBanner.revisionNumber}</strong> has been published
+              {pendingPublishedBanner.changedPages.length > 0
+                ? ` (${pendingPublishedBanner.changedPages.length} page${pendingPublishedBanner.changedPages.length === 1 ? "" : "s"} updated: ${pendingPublishedBanner.changedPages
+                    .slice(0, 6)
+                    .map((p) => `p.${p + 1}`)
+                    .join(", ")}${pendingPublishedBanner.changedPages.length > 6 ? "…" : ""})`
+                : ""}
+              {pendingPublishedBanner.releaseNote ? ` — "${pendingPublishedBanner.releaseNote}"` : ""}.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleSelectViewingRevision(pendingPublishedBanner.revisionId)}
+              className="rounded-lg bg-[#0f294a] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#173c6b]"
+            >
+              Switch to Rev {pendingPublishedBanner.revisionNumber}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingPublishedBanner(null)}
+              className="rounded-lg border border-blue-200 bg-white px-2.5 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-100"
+            >
+              Finish on Rev {activeViewingRevision?.revisionNumber ?? 1}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ==================== MAIN BODY (CANVAS + INSPECTOR) ==================== */}
       <div className="relative flex flex-1 overflow-hidden">
@@ -914,11 +1088,34 @@ export function StudioClient({ documentId }: { documentId: string }) {
           ) : (
             Array.from({ length: pageCount }, (_, idx) => {
               const dims = pageDims[idx] ?? { width: 612, height: 792 };
+              // Build chronological version list strictly for this page:
+              // Rev 1 (Original) + every subsequent ready revision where this page changed.
+              const pageVersions: RevisionSummary[] = [];
+              for (const rev of readyRevisionsUpToView) {
+                if (idx >= rev.pageCount) continue;
+                if (
+                  rev.revisionNumber === 1 ||
+                  rev.changedPages.includes(idx) ||
+                  pageVersions.length === 0
+                ) {
+                  pageVersions.push(rev);
+                }
+              }
+              const defaultPageRevId =
+                pageVersions.at(-1)?.id ?? viewingRevisionId ?? docMeta.document.activeRevisionId;
+              const overrideRevId = pageRevisionOverrides[idx];
+              const activePageRevId =
+                overrideRevId && pageVersions.some((v) => v.id === overrideRevId)
+                  ? overrideRevId
+                  : defaultPageRevId;
+
               return (
                 <PdfPageCanvas
                   key={idx}
                   pdfDoc={pdfDoc}
-                  revisionId={docMeta.document.activeRevisionId}
+                  pdfDocsByRevId={pdfDocsByRevId}
+                  revisionId={activePageRevId}
+                  pageVersions={pageVersions}
                   pageIndex={idx}
                   baseWidth={dims.width}
                   baseHeight={dims.height}
@@ -929,6 +1126,8 @@ export function StudioClient({ documentId }: { documentId: string }) {
                   profiles={profiles}
                   cursorBus={sessionRef.current!.cursorBus}
                   canEdit={canEdit}
+                  onSelectPageRevision={handleSelectPageRevision}
+                  onEnsureRevisionPdfLoaded={ensureRevisionPdfLoaded}
                   onVisibilityChange={handleVisibilityChange}
                   onPointerMovePage={handlePointerMovePage}
                   onTextSelected={handleTextSelected}
@@ -944,6 +1143,7 @@ export function StudioClient({ documentId }: { documentId: string }) {
           role={docMeta.me.role}
           selfActorId={docMeta.me.actorId}
           anonymityPolicy={anonymityPolicy}
+          revisions={revisions}
           annotations={crdtState.annotations}
           threads={crdtState.threads}
           suggestions={crdtState.suggestions}
@@ -1363,6 +1563,32 @@ export function StudioClient({ documentId }: { documentId: string }) {
             )}
           </div>
         </div>
+      )}
+
+      {/* ==================== REVISIONS & PAGE VERSIONING MODAL ==================== */}
+      {showRevisionsModal && (
+        <RevisionsModal
+          documentId={docMeta.document.id}
+          activeRevisionId={docMeta.document.activeRevisionId}
+          viewingRevisionId={viewingRevisionId}
+          revisions={revisions}
+          systemRole={docMeta.me.systemRole}
+          docRole={docMeta.me.role}
+          onClose={() => setShowRevisionsModal(false)}
+          onRevisionsUpdated={(nextRevs, publishedId) => {
+            setRevisions(nextRevs);
+            if (publishedId) {
+              setDocMeta((prev) =>
+                prev
+                  ? { ...prev, document: { ...prev.document, activeRevisionId: publishedId } }
+                  : prev
+              );
+            }
+          }}
+          onSelectViewingRevision={handleSelectViewingRevision}
+          onJumpToPage={handleJumpToPage}
+          onToast={pushToast}
+        />
       )}
 
       {/* ==================== TOAST STACK ==================== */}
